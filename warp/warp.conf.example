@@ -1,0 +1,21 @@
+[Interface]
+PrivateKey = <из wgcf-profile.conf>
+Address = <IPv4-адрес из wgcf-profile.conf, например 172.16.0.2/32>
+MTU = 1280
+Table = off
+
+PostUp = ip route add default dev %i table 200
+PostUp = ip rule add iif awg0 lookup 200 priority 100
+PostUp = iptables -I FORWARD -i awg0 -o %i -j ACCEPT
+PostUp = iptables -I FORWARD -i %i -o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostUp = iptables -t nat -A POSTROUTING -o %i -j MASQUERADE
+
+PostDown = ip rule del iif awg0 lookup 200 priority 100
+PostDown = iptables -D FORWARD -i awg0 -o %i -j ACCEPT
+PostDown = iptables -D FORWARD -i %i -o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostDown = iptables -t nat -D POSTROUTING -o %i -j MASQUERADE
+
+[Peer]
+PublicKey = <из wgcf-profile.conf>
+AllowedIPs = 0.0.0.0/0
+Endpoint = engage.cloudflareclient.com:2408

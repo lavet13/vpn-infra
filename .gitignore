@@ -1,0 +1,12 @@
+# конфиги с ключами
+*.conf
+!*.conf.example
+# клиентские ключи и QR
+*.vpn
+*.vpnuri
+*.png
+# аккаунт и профиль WARP
+wgcf-account.toml
+wgcf-profile.conf
+# архивы установщика с ключами
+*.tar.gz
