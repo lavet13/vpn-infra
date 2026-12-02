@@ -824,6 +824,7 @@ sudo journalctl -u warp-watchdog -n 20
 ```text
 vpn-infra/
 ├── README.md                        ← этот файл
+├── LICENSE
 ├── .gitignore
 ├── warp/warp.conf.example           ← раздел 6.2 с заглушками вместо ключей
 ├── scripts/warp-watchdog
@@ -832,22 +833,7 @@ vpn-infra/
     └── warp-watchdog.timer
 ```
 
-`.gitignore` — страховка от случайного коммита секретов:
-
-```gitignore
-# конфиги с ключами
-*.conf
-!*.conf.example
-# клиентские ключи и QR
-*.vpn
-*.vpnuri
-*.png
-# аккаунт и профиль WARP
-wgcf-account.toml
-wgcf-profile.conf
-# архивы установщика с ключами
-*.tar.gz
-```
+Правила игнорирования — в файле [`.gitignore`](.gitignore): конфиги с ключами, ключи и QR клиентов, аккаунт WARP, архивы установщика.
 
 Репозиторий публичный, поэтому в нём **только заглушки**: ни реальных адресов, ни портов SSH, ни имён пользователей, ни ключей. Схема сама по себе не секрет; секрет — какой именно сервер её использует. Перед каждым коммитом:
 
