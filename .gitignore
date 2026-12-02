@@ -5,3 +5,7 @@
 *.vpnuri
 *.png
 !docs/**/*.png
+# аккаунт WARP
+wgcf-account.toml
+# архивы установщика с ключами
+*.tar.gz
