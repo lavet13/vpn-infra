@@ -1,12 +1,7 @@
-# конфиги с ключами
+# конфиги с ключами; примеры называем *.example — правило их не задевает
 *.conf
-!*.conf.example
 # клиентские ключи и QR
 *.vpn
 *.vpnuri
 *.png
-# аккаунт и профиль WARP
-wgcf-account.toml
-wgcf-profile.conf
-# архивы установщика с ключами
-*.tar.gz
+!docs/**/*.png

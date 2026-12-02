@@ -1,0 +1,7 @@
+# Runs the WARP health check once; started every 3 minutes by warp-watchdog.timer
+[Unit]
+Description=Check the Cloudflare WARP exit and restart it if it is down
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/warp-watchdog

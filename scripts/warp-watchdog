@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 
-# script ran by a systemd timer which checks every 3 min whether the warp is on
+# script run by a systemd timer which checks every 3 min whether the warp is on
 # on the 1st failure it's trying to restart the service awg-quick@warp
-# after several failing attempts it's going to re-register: wgcf register + generate in a new folder
+# after several failing attempts it's going to log -> would re-register
+#
+# TODO(not implemented):
+# re-register: wgcf register + generate in a new folder
 # swap PrivateKey/Address into warp.conf through a temp file and restart
 # if the re-register failed it will stop retrying for an hour which avoids hammering Cloudflare's registration limit and *notify you*
 
@@ -15,7 +18,7 @@ readonly FAILS_FILE="$STATE_DIR/fails"
 readonly RESTART_LIMIT=3
 
 # root check
-[[ $EUID -eq 0 ]] || { echo "this script should be ran with root privileges" 1>&2; exit 1; }
+[[ $EUID -eq 0 ]] || { echo "this script should be run with root privileges" 1>&2; exit 1; }
 
 check_warp() {
   # local out=$(...) would hide curl's exit status, because local itself succeeds
@@ -35,7 +38,6 @@ main() {
       log "recovered"
       echo 0 > "$FAILS_FILE"
     fi
-    log "warp healthy"
   else
     fails=$(( fails + 1 ))
     echo "$fails" > "$FAILS_FILE"
