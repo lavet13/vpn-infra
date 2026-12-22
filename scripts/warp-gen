@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+
+# makes AmneziaWG configs that connect a device straight to Cloudflare WARP
+# (device -> WARP, this server is not in the path, it only creates the files)
+#
+# usage: warp-gen <name> [count]
+#   warp-gen phone      new WARP account + 3 configs: phone-1, phone-2, phone-3
+#   warp-gen phone      again: same account, 3 fresh endpoints (when all of them died)
+#   warp-gen anna 5     another device: its own account, 5 configs
+#
+# one name = one device = one account
+# the configs of one name share a key: import all of them, turn on ONE at a time
+#
+# optional variables: ENDPOINT=ip:port (then 1 config), DOMAIN=example.ru, OUT_DIR=/path
+#
+# needs: awg curl jq qrencode python3 python3-cryptography
+#
+# the endpoint ranges, ports and masking domains come from
+# https://github.com/nellimonix/warp-config-generator-vercel (MIT)
+
+set -euo pipefail
+umask 077   # everything created here is readable by root only
+
+readonly API=${API:-https://api.cloudflareclient.com/v0i1909051800}
+readonly HEADERS=(-H 'User-Agent: okhttp/3.12.1' -H 'Content-Type: application/json')
+readonly OUT_DIR=${OUT_DIR:-/root/warp-gen}
+
+# all of them are the same WARP service, only the address and port differ
+readonly SUBNETS=(
+  162.159.192 162.159.195 188.114.96 188.114.97 188.114.98 188.114.99
+  8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69
+)
+readonly PORTS=(
+  500 854 859 864 878 880 890 891 894 903 908 928 934 939 942 943 945 946
+  955 968 987 988 1002 1010 1014 1018 1070 1074 1180 1387 1701 1843 2371
+  2408 2506 3138 3476 3581 3854 4177 4198 4233 4500 5279 5956 7103 7152
+  7156 7281 7559 8319 8742 8854 8886
+)
+# the site name that a filter reads in the fake QUIC packet
+readonly DOMAINS=(
+  akbars.ru babyblog.ru dnevnik.ru edimdoma.ru is74.ru ivi.ru
+  kopilkaurokov.ru naked-science.ru nplus1.ru obrazovaka.ru sdamgia.ru
+  skyeng.ru uchi.ru mail.ru ozon.ru dzen.ru yandex.ru
+)
+
+die() {
+  echo "error: $*" 1>&2
+  exit 1
+}
+
+check_deps() {
+  local cmd
+  for cmd in awg curl jq qrencode python3; do
+    command -v "$cmd" > /dev/null || die "$cmd is not installed"
+  done
+  python3 -c 'import cryptography' 2> /dev/null || die "python3-cryptography is not installed"
+}
+
+# prints one random item of its arguments
+pick() {
+  shuf -n 1 -e "$@"
+}
+
+# registers a new anonymous WARP account and saves it to the file $1
+register() {
+  local file=$1 priv pub reg id token warp
+
+  # the private key never leaves this server, Cloudflare gets only the public one
+  priv=$(awg genkey)
+  pub=$(awg pubkey <<< "$priv")
+
+  reg=$(jq -n --arg key "$pub" --arg tos "$(date -u +%FT%TZ)" \
+    '{install_id: "", fcm_token: "", type: "ios", locale: "en_US", key: $key, tos: $tos}' |
+    curl -fsS -m 20 "${HEADERS[@]}" -X POST -d @- "$API/reg") || die "registration failed"
+  id=$(jq -er .result.id <<< "$reg") || die "no id in the reply"
+  token=$(jq -er .result.token <<< "$reg") || die "no token in the reply"
+
+  warp=$(curl -fsS -m 20 "${HEADERS[@]}" -H "Authorization: Bearer $token" \
+    -X PATCH -d '{"warp_enabled":true}' "$API/reg/$id") || die "could not enable WARP"
+
+  # through a temp file: a failed jq must not leave a broken account behind
+  jq -e --arg priv "$priv" --arg id "$id" --arg token "$token" \
+    '.result.config | {
+      id: $id, token: $token, private_key: $priv,
+      peer: (.peers[0].public_key // error("no peer")),
+      v4: (.interface.addresses.v4 // error("no v4")),
+      v6: (.interface.addresses.v6 // error("no v6"))
+    }' <<< "$warp" > "$file.tmp" || die "unexpected reply from Cloudflare"
+  mv "$file.tmp" "$file"
+}
+
+# prints a fake QUIC Initial packet for the domain $1 as an I1 value.
+# QUIC Initial keys are derived from the packet itself (RFC 9001, 5.2), so a
+# filter can decrypt it and finds the domain in the SNI. WARP drops the packet.
+quic_i1() {
+  python3 - "$1" <<'PY'
+import os
+import sys
+
+from cryptography.hazmat.primitives import hashes, hmac
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+
+domain = sys.argv[1].encode("ascii")
+dcid = bytes.fromhex(os.environ["DCID"]) if "DCID" in os.environ else os.urandom(1)
+
+
+def u16(n):
+    return n.to_bytes(2, "big")
+
+
+def varint(n):
+    return bytes([n]) if n < 64 else u16(n | 0x4000)
+
+
+def expand(secret, label, size):
+    label = b"tls13 " + label
+    info = u16(size) + bytes([len(label)]) + label + b"\0"
+    return HKDFExpand(hashes.SHA256(), size, info).derive(secret)
+
+
+# TLS ClientHello with a single extension: the server name
+name = b"\0" + u16(len(domain)) + domain
+sni = u16(0) + u16(len(name) + 2) + u16(len(name)) + name
+tail = b"\0" + u16(0) + b"\0" + u16(len(sni)) + sni
+# only its first byte and the part after the random (offset 38) are sent
+payload = b"\x06\0\x01\x01" + b"\x06" + varint(38) + varint(len(tail)) + tail
+
+salt = hmac.HMAC(bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"), hashes.SHA256())
+salt.update(dcid)
+secret = expand(salt.finalize(), b"client in", 32)
+key = expand(secret, b"quic key", 16)
+iv = expand(secret, b"quic iv", 12)
+hp = expand(secret, b"quic hp", 16)
+
+# packet number 0 in one byte, 16 = the AES-GCM tag
+head = (b"\xc0" + b"\0\0\0\x01" + bytes([len(dcid)]) + dcid + b"\0\0"
+        + varint(1 + len(payload) + 16) + b"\0")
+body = AESGCM(key).encrypt(iv, payload, head)
+
+# header protection hides the first byte's low bits and the packet number
+mask = Cipher(algorithms.AES(hp), modes.ECB()).encryptor().update(body[3:19])
+head = bytes([head[0] ^ (mask[0] & 0x0F)]) + head[1:-1] + bytes([head[-1] ^ mask[1]])
+print(f"<b 0x{(head + body).hex()}>")
+PY
+}
+
+# prints a config for the account file $1, the endpoint $2 and the domain $3
+render() {
+  local account=$1 endpoint=$2 domain=$3 i1
+  i1=$(quic_i1 "$domain")
+
+  # S and H keep the plain WireGuard values: Cloudflare is not an AmneziaWG
+  # server. Only the junk packets (Jc) and I1 are extra, and it ignores them
+  cat <<EOF
+[Interface]
+PrivateKey = $(jq -r .private_key "$account")
+Address = $(jq -r '"\(.v4), \(.v6)"' "$account")
+DNS = 1.1.1.1, 1.0.0.1
+MTU = 1280
+S1 = 0
+S2 = 0
+S3 = 0
+S4 = 0
+Jc = 6
+Jmin = 10
+Jmax = 50
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = $i1
+
+[Peer]
+PublicKey = $(jq -r .peer "$account")
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = $endpoint
+PersistentKeepalive = 25
+EOF
+}
+
+main() {
+  local name=${1:-} count=${2:-3}
+  [[ $name =~ ^[A-Za-z0-9_-]{1,12}$ ]] ||
+    die "usage: warp-gen <name> [count]; name: up to 12 latin letters, digits, _ or -"
+  [[ $count =~ ^[1-9]$ ]] || die "count must be 1-9"
+  [[ -z ${ENDPOINT:-} ]] || count=1
+  check_deps
+
+  local dir="$OUT_DIR/$name"
+  mkdir -p "$dir"
+  if [[ -s $dir/account.json ]]; then
+    echo "using the existing account of $name"
+  else
+    echo "registering a new WARP account for $name"
+    register "$dir/account.json"
+  fi
+
+  # a different subnet for each config, so one blocked range can't kill them all
+  local -a subnets
+  mapfile -t subnets < <(shuf -e "${SUBNETS[@]}")
+
+  # :? stops the script if a variable is empty, so rm can't hit anything else
+  rm -f "${dir:?}/${name:?}"-*.conf
+  local i endpoint domain conf
+  for (( i = 1; i <= count; i++ )); do
+    endpoint=${ENDPOINT:-${subnets[i - 1]}.$(shuf -i 1-10 -n 1):$(pick "${PORTS[@]}")}
+    domain=${DOMAIN:-$(pick "${DOMAINS[@]}")}
+    conf="$dir/$name-$i.conf"
+    render "$dir/account.json" "$endpoint" "$domain" > "$conf"
+
+    echo
+    echo "$name-$i: $endpoint, looks like $domain"
+    qrencode -t ansiutf8 < "$conf"
+    # give time to scan, but only when a person is watching
+    if [[ -t 0 && -t 1 ]] && (( i < count )); then
+      read -rp "press Enter for the next one "
+    fi
+  done
+  echo
+  echo "saved in $dir"
+}
+
+main "$@"

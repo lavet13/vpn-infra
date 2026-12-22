@@ -7,5 +7,6 @@
 !docs/**/*.png
 # аккаунт WARP
 wgcf-account.toml
+account.json
 # архивы установщика с ключами
 *.tar.gz
