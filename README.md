@@ -805,7 +805,7 @@ rm ~/*.vpnuri
 
 ## 11. Watchdog (в работе)
 
-Скрипт `scripts/warp-watchdog` + `systemd/warp-watchdog.{service,timer}`: каждые 3 минуты проверяет `warp=on` через `https://www.cloudflare.com/cdn-cgi/trace`, при первом сбое перезапускает `awg-quick@warp`. Дальше по плану: уведомление в Telegram, переключение на запасной аккаунт WARP, пауза на час после неудачной перерегистрации.
+Скрипт `scripts/warp-watchdog` + `systemd/warp-watchdog.{service,timer}`: каждые 3 минуты проверяет `warp=on` через `https://www.cloudflare.com/cdn-cgi/trace`, при сбое перезапускает `awg-quick@warp`, а если не помогло — перебирает другие адреса Cloudflare, пока WARP не ответит. Дальше по плану: уведомление в Telegram, переключение на запасной аккаунт WARP, пауза на час после неудачной перерегистрации.
 
 Установка (когда будет готов):
 

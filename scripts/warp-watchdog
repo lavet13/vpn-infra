@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 
 # script run by a systemd timer which checks every 3 min whether the warp is on
-# on the 1st failure it's trying to restart the service awg-quick@warp
-# after several failing attempts it's going to log -> would re-register
+# when it's down, one run tries everything in order:
+#   1. restart the service awg-quick@warp
+#   2. switch to other Cloudflare endpoints, one by one, until warp answers
+# after several failed runs in a row it's going to log -> would re-register
 #
 # TODO(not implemented):
 # re-register: wgcf register + generate in a new folder
@@ -15,7 +17,16 @@ set -euo pipefail
 readonly IFACE=warp
 readonly STATE_DIR=/run/warp-watchdog
 readonly FAILS_FILE="$STATE_DIR/fails"
-readonly RESTART_LIMIT=3
+readonly FAIL_LIMIT=3
+
+# all of them are the same WARP service, only the address and port differ
+readonly ENDPOINTS=(
+  162.159.192.1:2408
+  162.159.195.1:500
+  188.114.97.66:4500
+  188.114.96.125:4500
+  8.6.112.3:988
+)
 
 # root check
 [[ $EUID -eq 0 ]] || { echo "this script should be run with root privileges" 1>&2; exit 1; }
@@ -29,25 +40,61 @@ check_warp() {
   grep -q 'warp=on' <<< "$out"
 }
 
+# a new handshake can take a few seconds, so give it two tries
+wait_for_warp() {
+  check_warp || check_warp
+}
+
+switch_endpoint() {
+  local peer endpoint
+  peer=$(awg show "$IFACE" peers) || return 1
+
+  # shuf: random order, so we don't always start with the same address
+  for endpoint in $(shuf -e "${ENDPOINTS[@]}"); do
+    log "trying endpoint ${endpoint}"
+    # changes the live interface only: routes and the blackhole rule stay,
+    # and the next restart goes back to Endpoint from warp.conf
+    awg set "$IFACE" peer "$peer" endpoint "$endpoint" || continue
+    if wait_for_warp; then
+      log "recovered with endpoint ${endpoint}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+repair() {
+  log "warp is restarting..."
+  # || log: under set -e a failed restart would end the script here
+  systemctl restart "awg-quick@${IFACE}" || log "restart failed"
+  if wait_for_warp; then
+    log "recovered after restart"
+    return 0
+  fi
+  switch_endpoint
+}
+
 main() {
   mkdir -p "$STATE_DIR"
   local fails
   fails=$(cat "$FAILS_FILE" 2>/dev/null || echo 0)
+
   if check_warp; then
-    if (( fails > 0 )); then
-      log "recovered"
-      echo 0 > "$FAILS_FILE"
-    fi
-  else
-    fails=$(( fails + 1 ))
-    echo "$fails" > "$FAILS_FILE"
-    log "warp broken (${fails}/${RESTART_LIMIT})"
-    if (( fails == 1 )); then
-      log "warp is restarting..."
-      systemctl restart "awg-quick@${IFACE}"
-    elif (( fails >= RESTART_LIMIT )); then
-      log "would re-register"
-    fi
+    echo 0 > "$FAILS_FILE"
+    return 0
+  fi
+
+  log "warp broken"
+  if repair; then
+    echo 0 > "$FAILS_FILE"
+    return 0
+  fi
+
+  fails=$(( fails + 1 ))
+  echo "$fails" > "$FAILS_FILE"
+  log "still broken after trying everything (${fails} runs in a row)"
+  if (( fails >= FAIL_LIMIT )); then
+    log "would re-register"
   fi
 }
 
