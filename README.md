@@ -629,6 +629,11 @@ grep -E '^(Address|MTU|Endpoint)' wgcf-profile.conf  # строки без кл�
 PrivateKey = <из wgcf-profile.conf>
 Address = <IPv4-адрес из wgcf-profile.conf, например 172.16.0.2/32>
 MTU = 1280
+# маскировка от фильтров; Cloudflare эти пакеты игнорирует
+Jc = 6
+Jmin = 10
+Jmax = 50
+I1 = <строка I1 из любого конфига warp-gen, раздел 8.1>
 Table = off
 
 PostUp = ip route add default dev %i table 200
