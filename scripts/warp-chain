@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 
-# makes two configs for a Linux client that reaches this server through WARP:
+# makes configs for a Linux client that reaches this server through WARP:
 #
 #   client -> WARP -> this server -> WARP -> website
 #
 # the operator sees only Cloudflare, so a blocked IP of this server doesn't matter
 #
-# usage: warp-chain <name>
+# usage: warp-chain <name> [count]
 #   first run:  new VPN client <name>_chain + its own WARP account
-#   again:      same client and account, a fresh WARP endpoint (when it died)
+#   again:      same client and account, fresh WARP endpoints (when all of them died)
 #
-# result: /root/warp-chain/<name>/warpout.conf   outer tunnel, client -> WARP
-#         /root/warp-chain/<name>/chain.conf     inner tunnel, client -> this server
-# on the client both go to /etc/amnezia/amneziawg/, then: awg-quick up chain
+# result: count (3) pairs in /root/warp-chain/<name>/, each with its own WARP endpoint:
+#   warpout-1.conf   outer tunnel, client -> WARP
+#   chain-1.conf     inner tunnel, client -> this server; starts and stops warpout-1
+# on the client all of them go to /etc/amnezia/amneziawg/, then: awg-quick up chain-1
+# the pairs share the keys: run ONE at a time, the others are spare
 #
 # needs: warp-gen (and everything it needs), amneziawg-installer
 
@@ -50,20 +52,26 @@ make_outer() {
   " "$1"
 }
 
-# inner tunnel: everything goes to the server $2, and it starts/stops the outer one.
-# "down || true" clears a warpout left over from a failed start.
+# inner tunnel number $3: everything goes to the server $2.
+# PreUp first removes any warpout-* left over from a failed start.
 # the blackhole route wins only when warpout is gone: no direct packets to the server
 make_inner() {
+  local hooks
+  hooks="PreUp = for i in {1..9}; do awg-quick down warpout-\$i 2>/dev/null || true; done; awg-quick up warpout-$3"
+  hooks+="\nPostUp = ip route add blackhole $2/32 metric 4242"
+  hooks+="\nPostDown = ip route del blackhole $2/32 metric 4242"
+  hooks+="\nPostDown = awg-quick down warpout-$3"
   sed -E "
-    s#^MTU.*#MTU = $INNER_MTU\nFwMark = $MARK\nPreUp = awg-quick down warpout 2>/dev/null || true; awg-quick up warpout\nPostUp = ip route add blackhole $2/32 metric 4242\nPostDown = ip route del blackhole $2/32 metric 4242\nPostDown = awg-quick down warpout#
-    s|^AllowedIPs.*|AllowedIPs = 0.0.0.0/0|
+    s#^MTU.*#MTU = $INNER_MTU\nFwMark = $MARK\n$hooks#
+    s#^AllowedIPs.*#AllowedIPs = 0.0.0.0/0#
   " "$1"
 }
 
 main() {
-  local name=${1:-}
+  local name=${1:-} count=${2:-3}
   [[ $name =~ ^[A-Za-z0-9_-]{1,12}$ ]] ||
-    die "usage: warp-chain <name>; name: up to 12 latin letters, digits, _ or -"
+    die "usage: warp-chain <name> [count]; name: up to 12 latin letters, digits, _ or -"
+  [[ $count =~ ^[1-9]$ ]] || die "count must be 1-9"
   command -v "$WARP_GEN" > /dev/null || die "warp-gen is not installed"
 
   local client="${name}_chain" conf server
@@ -81,18 +89,25 @@ main() {
   # a folder of its own: this account must not be shared with "warp-gen <name>"
   local dir="$OUT_DIR/$name"
   mkdir -p "$dir"
-  env OUT_DIR="$dir/warp" "$WARP_GEN" "$name" 1 > /dev/null || die "warp-gen failed"
+  env OUT_DIR="$dir/warp" "$WARP_GEN" "$name" "$count" > /dev/null || die "warp-gen failed"
 
-  make_outer "$dir/warp/$name/$name-1.conf" "$server" > "$dir/warpout.conf"
-  make_inner "$conf" "$server" > "$dir/chain.conf"
+  # :? stops the script if the variable is empty, so rm can't hit anything else
+  rm -f "${dir:?}"/{warpout,chain}*.conf
+  local i outer inner
+  for (( i = 1; i <= count; i++ )); do
+    outer="$dir/warpout-$i.conf"
+    inner="$dir/chain-$i.conf"
+    make_outer "$dir/warp/$name/$name-$i.conf" "$server" > "$outer"
+    make_inner "$conf" "$server" "$i" > "$inner"
 
-  # a changed template must not silently give a config that bypasses WARP
-  grep -qx "AllowedIPs = $server/32" "$dir/warpout.conf" || die "warpout.conf came out wrong"
-  [[ $(grep -c "^FwMark = $MARK$" "$dir/warpout.conf") == 1 ]] || die "warpout.conf came out wrong"
-  [[ $(grep -c "^FwMark = $MARK$" "$dir/chain.conf") == 1 ]] || die "chain.conf came out wrong"
+    # a changed template must not silently give a config that bypasses WARP
+    grep -qx "AllowedIPs = $server/32" "$outer" || die "$outer came out wrong"
+    [[ $(grep -c "^FwMark = $MARK$" "$outer") == 1 ]] || die "$outer came out wrong"
+    [[ $(grep -c "^FwMark = $MARK$" "$inner") == 1 ]] || die "$inner came out wrong"
 
-  echo "WARP entry: $(sed -n 's/^Endpoint = //p' "$dir/warpout.conf"), server: $server"
-  echo "saved: $dir/warpout.conf $dir/chain.conf"
+    echo "chain-$i: WARP entry $(sed -n 's/^Endpoint = //p' "$outer"), server $server"
+  done
+  echo "saved in $dir"
 }
 
 main "$@"

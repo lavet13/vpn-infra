@@ -782,19 +782,20 @@ sudo warp-gen anna         # другой человек или устройст
 
 ```bash
 sudo install -m 700 scripts/warp-chain /usr/local/sbin/warp-chain
-sudo warp-chain pc         # клиент pc_chain + свой аккаунт WARP → /root/warp-chain/pc/{warpout,chain}.conf
+sudo warp-chain pc         # клиент pc_chain + свой аккаунт WARP → 3 пары конфигов в /root/warp-chain/pc/
 ```
 
-На клиенте оба файла положить в `/etc/amnezia/amneziawg/` (права 600), дальше одной командой:
+На клиенте все шесть файлов положить в `/etc/amnezia/amneziawg/` (права 600), дальше одной командой:
 
 ```bash
-sudo awg-quick up chain    # сам поднимает и warpout
-sudo awg-quick down chain  # сам опускает и warpout
+sudo awg-quick up chain-1    # сам поднимает и warpout-1
+sudo awg-quick down chain-1  # сам опускает и warpout-1
 ```
 
 Проверка: `curl -4 -s https://api.ipify.org` показывает адрес Cloudflare, а на сервере у этого клиента в `awg show awg0 endpoints` тоже адрес Cloudflare, а не домашний.
 
-- Перестал подключаться — снова `sudo warp-chain pc`: клиент и аккаунт те же, адрес WARP новый; на клиенте заменить `warpout.conf`.
+- Включать **только одну** пару: ключи у них общие. Перестала подключаться — `down chain-1`, затем `up chain-2`.
+- Умерли все три — снова `sudo warp-chain pc`: клиент и аккаунт те же, адреса WARP новые; на клиенте заменить файлы.
 - Если WARP отвалился, маршрут `blackhole` не даёт клиенту обратиться к серверу напрямую.
 - Одно имя = одно устройство. В файлах приватные ключи.
 
