@@ -89,7 +89,11 @@ main() {
   # a folder of its own: this account must not be shared with "warp-gen <name>"
   local dir="$OUT_DIR/$name"
   mkdir -p "$dir"
-  env OUT_DIR="$dir/warp" "$WARP_GEN" "$name" "$count" > /dev/null || die "warp-gen failed"
+  # its output has the masking domains and QR codes; only the first is needed here
+  local -a domains
+  local log
+  log=$(env OUT_DIR="$dir/warp" "$WARP_GEN" "$name" "$count") || die "warp-gen failed"
+  mapfile -t domains < <(sed -nE 's/^.*, looks like ([a-z0-9.-]+)$/\1/p' <<< "$log")
 
   # :? stops the script if the variable is empty, so rm can't hit anything else
   rm -f "${dir:?}"/{warpout,chain}*.conf
@@ -105,7 +109,7 @@ main() {
     [[ $(grep -c "^FwMark = $MARK$" "$outer") == 1 ]] || die "$outer came out wrong"
     [[ $(grep -c "^FwMark = $MARK$" "$inner") == 1 ]] || die "$inner came out wrong"
 
-    echo "chain-$i: WARP entry $(sed -n 's/^Endpoint = //p' "$outer"), server $server"
+    echo "chain-$i: WARP entry $(sed -n 's/^Endpoint = //p' "$outer"), looks like ${domains[i - 1]:-?}, server $server"
   done
   echo "saved in $dir"
 }
