@@ -774,6 +774,30 @@ sudo warp-gen anna         # другой человек или устройст
 - Перестал работать — включить следующий. Умерли все три — снова `sudo warp-gen phone`: аккаунт тот же, адреса новые.
 - Файлы лежат в `/root/warp-gen/<имя>/` и содержат приватный ключ — в репозиторий не класть.
 
+### 8.2 Вход через WARP: клиент → WARP → сервер → WARP
+
+Оператор видит только Cloudflare, поэтому **блокировка IP сервера не мешает**. Сайты видят WARP сервера, а не сам сервер. Нужны два вложенных туннеля, поэтому это только для Linux: Android держит один VPN за раз.
+
+На сервере (нужен установленный `warp-gen`, раздел 8.1):
+
+```bash
+sudo install -m 700 scripts/warp-chain /usr/local/sbin/warp-chain
+sudo warp-chain pc         # клиент pc_chain + свой аккаунт WARP → /root/warp-chain/pc/{warpout,chain}.conf
+```
+
+На клиенте оба файла положить в `/etc/amnezia/amneziawg/` (права 600), дальше одной командой:
+
+```bash
+sudo awg-quick up chain    # сам поднимает и warpout
+sudo awg-quick down chain  # сам опускает и warpout
+```
+
+Проверка: `curl -4 -s https://api.ipify.org` показывает адрес Cloudflare, а на сервере у этого клиента в `awg show awg0 endpoints` тоже адрес Cloudflare, а не домашний.
+
+- Перестал подключаться — снова `sudo warp-chain pc`: клиент и аккаунт те же, адрес WARP новый; на клиенте заменить `warpout.conf`.
+- Если WARP отвалился, маршрут `blackhole` не даёт клиенту обратиться к серверу напрямую.
+- Одно имя = одно устройство. В файлах приватные ключи.
+
 ---
 
 ## 9. Если сменился IP сервера
@@ -849,6 +873,7 @@ vpn-infra/
 ├── .gitignore
 ├── warp/warp.conf.example           ← раздел 6.2 с заглушками вместо ключей
 ├── scripts/
+│   ├── warp-chain                   ← раздел 8.2
 │   ├── warp-gen                     ← раздел 8.1
 │   └── warp-watchdog                ← раздел 11
 └── systemd/

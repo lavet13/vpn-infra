@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+# makes two configs for a Linux client that reaches this server through WARP:
+#
+#   client -> WARP -> this server -> WARP -> website
+#
+# the operator sees only Cloudflare, so a blocked IP of this server doesn't matter
+#
+# usage: warp-chain <name>
+#   first run:  new VPN client <name>_chain + its own WARP account
+#   again:      same client and account, a fresh WARP endpoint (when it died)
+#
+# result: /root/warp-chain/<name>/warpout.conf   outer tunnel, client -> WARP
+#         /root/warp-chain/<name>/chain.conf     inner tunnel, client -> this server
+# on the client both go to /etc/amnezia/amneziawg/, then: awg-quick up chain
+#
+# needs: warp-gen (and everything it needs), amneziawg-installer
+
+set -euo pipefail
+umask 077   # everything created here is readable by root only
+
+readonly OUT_DIR=${OUT_DIR:-/root/warp-chain}
+readonly AWG_DIR=${AWG_DIR:-/root/awg}
+readonly WARP_GEN=${WARP_GEN:-warp-gen}
+
+# both tunnels carry the same mark, so their own packets are not pulled
+# into the inner tunnel again (awg-quick skips packets with this mark)
+readonly MARK=51820
+
+# the inner packets have to fit into WARP (1280) with the AmneziaWG padding
+readonly INNER_MTU=1080
+
+die() {
+  echo "error: $*" 1>&2
+  exit 1
+}
+
+# prints the path of the client config $1, or nothing
+find_client() {
+  find "$AWG_DIR" -maxdepth 2 -name "$1.conf" -print -quit
+}
+
+# outer tunnel: only the traffic to the server $2 goes into WARP
+make_outer() {
+  sed -E "
+    s|^(Address = [0-9.]+).*|\1/32|
+    /^DNS/d
+    s|^MTU.*|&\nFwMark = $MARK|
+    s|^AllowedIPs.*|AllowedIPs = $2/32|
+  " "$1"
+}
+
+# inner tunnel: everything goes to the server $2, and it starts/stops the outer one.
+# "down || true" clears a warpout left over from a failed start.
+# the blackhole route wins only when warpout is gone: no direct packets to the server
+make_inner() {
+  sed -E "
+    s#^MTU.*#MTU = $INNER_MTU\nFwMark = $MARK\nPreUp = awg-quick down warpout 2>/dev/null || true; awg-quick up warpout\nPostUp = ip route add blackhole $2/32 metric 4242\nPostDown = ip route del blackhole $2/32 metric 4242\nPostDown = awg-quick down warpout#
+    s|^AllowedIPs.*|AllowedIPs = 0.0.0.0/0|
+  " "$1"
+}
+
+main() {
+  local name=${1:-}
+  [[ $name =~ ^[A-Za-z0-9_-]{1,12}$ ]] ||
+    die "usage: warp-chain <name>; name: up to 12 latin letters, digits, _ or -"
+  command -v "$WARP_GEN" > /dev/null || die "warp-gen is not installed"
+
+  local client="${name}_chain" conf server
+  conf=$(find_client "$client")
+  if [[ -z $conf ]]; then
+    echo "adding the VPN client $client"
+    bash "$AWG_DIR/manage_amneziawg.sh" add "$client" > /dev/null || die "could not add $client"
+    conf=$(find_client "$client")
+    [[ -n $conf ]] || die "no config for $client in $AWG_DIR"
+  fi
+
+  server=$(sed -nE 's/^Endpoint = ([0-9.]+):[0-9]+$/\1/p' "$conf")
+  [[ -n $server ]] || die "Endpoint in $conf is not an IPv4 address"
+
+  # a folder of its own: this account must not be shared with "warp-gen <name>"
+  local dir="$OUT_DIR/$name"
+  mkdir -p "$dir"
+  env OUT_DIR="$dir/warp" "$WARP_GEN" "$name" 1 > /dev/null || die "warp-gen failed"
+
+  make_outer "$dir/warp/$name/$name-1.conf" "$server" > "$dir/warpout.conf"
+  make_inner "$conf" "$server" > "$dir/chain.conf"
+
+  # a changed template must not silently give a config that bypasses WARP
+  grep -qx "AllowedIPs = $server/32" "$dir/warpout.conf" || die "warpout.conf came out wrong"
+  [[ $(grep -c "^FwMark = $MARK$" "$dir/warpout.conf") == 1 ]] || die "warpout.conf came out wrong"
+  [[ $(grep -c "^FwMark = $MARK$" "$dir/chain.conf") == 1 ]] || die "chain.conf came out wrong"
+
+  echo "WARP entry: $(sed -n 's/^Endpoint = //p' "$dir/warpout.conf"), server: $server"
+  echo "saved: $dir/warpout.conf $dir/chain.conf"
+}
+
+main "$@"
