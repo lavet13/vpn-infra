@@ -11,7 +11,9 @@
 # one name = one device = one account
 # the configs of one name share a key: import all of them, turn on ONE at a time
 #
-# optional variables: ENDPOINT=ip:port (then 1 config), DOMAIN=example.ru, OUT_DIR=/path
+# optional variables: DOMAIN=example.ru, OUT_DIR=/path and
+#   ENDPOINT="ip:port ip:port"   exact addresses instead of random ones, one config each
+#                                (warp-probe finds good ones for your network)
 #
 # needs: awg curl jq qrencode python3 python3-cryptography
 #
@@ -185,7 +187,13 @@ main() {
   [[ $name =~ ^[A-Za-z0-9_-]{1,12}$ ]] ||
     die "usage: warp-gen <name> [count]; name: up to 12 latin letters, digits, _ or -"
   [[ $count =~ ^[1-9]$ ]] || die "count must be 1-9"
-  [[ -z ${ENDPOINT:-} ]] || count=1
+  local -a fixed
+  read -ra fixed <<< "${ENDPOINT:-}"
+  if (( ${#fixed[@]} > 0 )); then
+    count=${#fixed[@]}
+    (( count <= 9 )) || die "at most 9 endpoints"
+    [[ "${fixed[*]} " =~ ^([0-9]+(\.[0-9]+){3}:[0-9]+\ )+$ ]] || die "ENDPOINT must be ip:port, separated by spaces"
+  fi
   check_deps
 
   local dir="$OUT_DIR/$name"
@@ -205,7 +213,7 @@ main() {
   rm -f "${dir:?}/${name:?}"-*.conf
   local i endpoint domain conf
   for (( i = 1; i <= count; i++ )); do
-    endpoint=${ENDPOINT:-${subnets[i - 1]}.$(shuf -i 1-10 -n 1):$(pick "${PORTS[@]}")}
+    endpoint=${fixed[i - 1]:-${subnets[i - 1]}.$(shuf -i 1-10 -n 1):$(pick "${PORTS[@]}")}
     domain=${DOMAIN:-$(pick "${DOMAINS[@]}")}
     conf="$dir/$name-$i.conf"
     render "$dir/account.json" "$endpoint" "$domain" > "$conf"

@@ -30,6 +30,8 @@ readonly INNER=probe
 readonly INNER_CONF=/run/warp-probe/$INNER.conf
 readonly WARP_TARGET=1.0.0.1
 readonly PINGS=30
+# an address that loses more than this is never recommended
+readonly MAX_LOSS=5
 
 die() {
   echo "error: $*" 1>&2
@@ -133,7 +135,7 @@ main() {
 
   echo "testing ${#list[@]} endpoints, about 15 seconds each. server: $SERVER"
   printf '%-24s %14s %16s\n' ENDPOINT 'WARP loss/ms' 'SERVER loss/ms'
-  local endpoint wloss wrtt sloss srtt results=""
+  local endpoint wloss wrtt sloss srtt server_ok=0 results=""
   for endpoint in "${list[@]}"; do
     use_endpoint "$endpoint"
     if ! wait_handshake; then
@@ -146,15 +148,20 @@ main() {
       read -r sloss srtt <<< "$(measure "$SERVER_INSIDE" "$INNER")"
     fi
     printf '%-24s %14s %16s\n' "$endpoint" "$wloss% $wrtt" "$sloss% $srtt"
-    # if the server is at 100 everywhere, the WARP column decides
-    [[ $wloss == 100 ]] || results+="$sloss $wloss $wrtt $endpoint"$'\n'
+    (( sloss > MAX_LOSS )) || server_ok=1
+    (( wloss > MAX_LOSS )) || results+="$sloss $wloss $wrtt $endpoint"$'\n'
   done
 
   local -a best
   mapfile -t best < <(sort -n -k1,1 -k2,2 -k3,3 <<< "$results" | awk 'NF && !seen[$4]++ {print $4}' | head -3)
-  (( ${#best[@]} > 0 )) || die "no endpoint answered"
+  (( ${#best[@]} > 0 )) || die "no address without loss; run it again, the random ones will be different"
   echo
   echo "best: ${best[*]}"
+  if (( server_ok )); then
+    echo "new configs with these addresses, on the server: ENDPOINT=\"${best[*]}\" warp-gen <name>"
+  else
+    echo "but the way to the server is bad through ALL of them: use another server" 1>&2
+  fi
 
   if [[ $save == save ]]; then
     for i in "${!best[@]}"; do

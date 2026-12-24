@@ -16,6 +16,8 @@
 # on the client all of them go to /etc/amnezia/amneziawg/, then: awg-quick up chain-1
 # the pairs share the keys: run ONE at a time, the others are spare
 #
+# ENDPOINT="ip:port ip:port" uses these addresses instead of random ones, see warp-gen
+#
 # needs: warp-gen (and everything it needs), amneziawg-installer
 
 set -euo pipefail
@@ -29,8 +31,10 @@ readonly WARP_GEN=${WARP_GEN:-warp-gen}
 # into the inner tunnel again (awg-quick skips packets with this mark)
 readonly MARK=51820
 
-# the inner packets have to fit into WARP (1280) with the AmneziaWG padding
-readonly INNER_MTU=1080
+# the inner packets have to fit into the outer tunnel together with their wrapping:
+# 60 bytes = IPv4 (20) + UDP (8) + WireGuard (32), and S4 bytes of AmneziaWG on top
+readonly OUTER_MTU=1280
+readonly WRAPPING=60
 
 die() {
   echo "error: $*" 1>&2
@@ -56,13 +60,15 @@ make_outer() {
 # PreUp first removes any warpout-* left over from a failed start.
 # the blackhole route wins only when warpout is gone: no direct packets to the server
 make_inner() {
-  local hooks
+  local hooks s4 mtu
+  s4=$(sed -nE 's/^S4 = ([0-9]+).*/\1/p' "$1")
+  mtu=$(( OUTER_MTU - WRAPPING - ${s4:-0} ))
   hooks="PreUp = for i in {1..9}; do awg-quick down warpout-\$i 2>/dev/null || true; done; awg-quick up warpout-$3"
   hooks+="\nPostUp = ip route add blackhole $2/32 metric 4242"
   hooks+="\nPostDown = ip route del blackhole $2/32 metric 4242"
   hooks+="\nPostDown = awg-quick down warpout-$3"
   sed -E "
-    s#^MTU.*#MTU = $INNER_MTU\nFwMark = $MARK\n$hooks#
+    s#^MTU.*#MTU = $mtu\nFwMark = $MARK\n$hooks#
     s#^AllowedIPs.*#AllowedIPs = 0.0.0.0/0#
   " "$1"
 }
@@ -72,6 +78,9 @@ main() {
   [[ $name =~ ^[A-Za-z0-9_-]{1,12}$ ]] ||
     die "usage: warp-chain <name> [count]; name: up to 12 latin letters, digits, _ or -"
   [[ $count =~ ^[1-9]$ ]] || die "count must be 1-9"
+  local -a fixed
+  read -ra fixed <<< "${ENDPOINT:-}"
+  (( ${#fixed[@]} == 0 )) || count=${#fixed[@]}
   command -v "$WARP_GEN" > /dev/null || die "warp-gen is not installed"
 
   local client="${name}_chain" conf server
