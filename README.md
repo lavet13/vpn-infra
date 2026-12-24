@@ -317,9 +317,23 @@ ENDPOINT="8.47.69.3:955 162.159.195.1:946" warp-chain anna    # каскад, а
 cd warp-test && go mod tidy
 GOOS=windows go build -trimpath -ldflags='-s -w' .      # warp-test.exe
 go build -trimpath -ldflags='-s -w' .                   # для Linux
+GOOS=android GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o warp-test-android .
 ```
 
-На телефоне — вручную: выбирать входы по очереди и каждый раз запускать `ping 10.9.9.1`.
+#### Проверить на телефоне (Android)
+
+Нужен [Termux](https://github.com/termux/termux-app). Скачать на телефон `warp-test-android` и файлы из `/root/warp-chain/anna/app/`, выключить VPN и Wi-Fi, затем в Termux:
+
+```bash
+termux-setup-storage                                  # один раз: доступ к папке загрузок
+mkdir -p ~/anna && cd ~/anna
+cp ~/storage/downloads/{warp-test-android,anna-*.conf} .
+chmod +x warp-test-android
+./warp-test-android
+rm -rf ~/storage/downloads/anna-best && cp -r best ~/storage/downloads/anna-best
+```
+
+Добавить в WG Tunnel файлы из `Download/anna-best`, потом удалить их из загрузок: в них ключи.
 
 Адрес хорош только для той сети, где его проверяли. Для мобильного интернета раздай его с телефона на компьютер и запусти `warp-probe` там.
 

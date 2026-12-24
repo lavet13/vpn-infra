@@ -153,19 +153,28 @@ func findConfigs(dir string) (server *config, warps []*config, err error) {
 	return server, warps, nil
 }
 
-// vpnIsOn tells if the traffic of this computer already goes through one of these tunnels.
+// vpnIsOn tells if the traffic already goes through one of these tunnels, or through
+// another client of the same server: they all have addresses from one /24 network.
 func vpnIsOn(configs ...*config) bool {
+	var ips []net.IP
 	addrs, _ := net.InterfaceAddrs()
 	for _, addr := range addrs {
 		if ip, ok := addr.(*net.IPNet); ok {
-			for _, c := range configs {
-				if ip.IP.Equal(c.addr.AsSlice()) {
-					return true
-				}
-			}
+			ips = append(ips, ip.IP)
 		}
 	}
-	return false
+	// Android does not give the list above to programs, but tells the own address
+	// of a connection. Nothing is sent: UDP has no handshake
+	if sock, err := net.Dial("udp4", configs[0].endpoint); err == nil {
+		ips = append(ips, sock.LocalAddr().(*net.UDPAddr).IP)
+		sock.Close()
+	}
+	return slices.ContainsFunc(ips, func(ip net.IP) bool {
+		return slices.ContainsFunc(configs, func(c *config) bool {
+			network := net.IPNet{IP: c.addr.AsSlice(), Mask: net.CIDRMask(24, 32)}
+			return network.Contains(ip)
+		})
+	})
 }
 
 func endpoints(warps []*config) []string {
