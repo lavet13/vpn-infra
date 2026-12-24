@@ -8,9 +8,13 @@
 #
 # for each endpoint it measures the packet loss twice:
 #   WARP     you -> Cloudflare                (ping 1.0.0.1)
-#   SERVER   you -> Cloudflare -> your server (ping the server's own address)
+#   SERVER   you -> Cloudflare -> your server (ping inside the VPN, so it is UDP:
+#            an ordinary ping can be fine while the VPN loses most packets)
 # WARP bad                  the endpoint is bad for your network: take another one
 # WARP good, SERVER bad     the way from Cloudflare to the server is bad
+#
+# another set of configs, for example mob-warpout-1 and mob-chain-1:
+#   sudo PREFIX=mob- warp-probe
 #
 # needs: awg, awg-quick, ping; the endpoint lists are read from warp-gen nearby
 
@@ -18,8 +22,12 @@ set -euo pipefail
 
 readonly CONF_DIR=${CONF_DIR:-/etc/amnezia/amneziawg}
 readonly AWG=${AWG:-awg}
-readonly IFACE=warpout-1
+readonly PREFIX=${PREFIX:-}
+readonly IFACE=${PREFIX}warpout-1
 readonly CONF="$CONF_DIR/$IFACE.conf"
+readonly CHAIN_CONF="$CONF_DIR/${PREFIX}chain-1.conf"
+readonly INNER=probe
+readonly INNER_CONF=/run/warp-probe/$INNER.conf
 readonly WARP_TARGET=1.0.0.1
 readonly PINGS=30
 
@@ -33,11 +41,11 @@ get() {
   sed -nE "s/^$1 = //p" "$2"
 }
 
-# prints "loss rtt" for the address $1, for example "10 105"
+# prints "loss rtt" for the address $1 through the interface $2, for example "10 105"
 measure() {
   local out loss rtt
   # -i 0.2: 5 packets a second; -s 1000: a data-sized packet; ping fails on 100% loss
-  out=$(ping -I "$IFACE" -n -q -c "$PINGS" -i 0.2 -W 1 -s 1000 "$1" 2> /dev/null) || true
+  out=$(ping -I "$2" -n -q -c "$PINGS" -i 0.2 -W 1 -s 1000 "$1" 2> /dev/null) || true
   loss=$(sed -nE 's/.* ([0-9]+)(\.[0-9]+)?% packet loss.*/\1/p' <<< "$out")
   rtt=$(sed -nE 's|^rtt [^=]*= [0-9.]+/([0-9]+).*|\1|p' <<< "$out")
   echo "${loss:-100} ${rtt:--}"
@@ -61,13 +69,37 @@ wait_handshake() {
   return 1
 }
 
+# chain-1 without its routes, DNS and hooks: only for the pings of this script
+make_inner_conf() {
+  install -d -m 700 "$(dirname "$INNER_CONF")"
+  (umask 077; sed -E '/^(DNS|PreUp|PostUp|PreDown|PostDown) =/d; s/^MTU.*/&\nTable = off/' \
+    "$CHAIN_CONF" > "$INNER_CONF")
+}
+
+# starts it again for every endpoint: that forces a new handshake with the server
+restart_inner() {
+  stop_inner
+  "$AWG-quick" up "$INNER_CONF" > /dev/null 2>&1 || return 1
+  ip route add "$SERVER_INSIDE/32" dev "$INNER"
+}
+
+stop_inner() {
+  "$AWG-quick" down "$INNER_CONF" > /dev/null 2>&1 || true
+}
+
+cleanup() {
+  stop_inner
+  "$AWG-quick" down "$CONF" > /dev/null 2>&1 || true
+  rm -rf "$(dirname "$INNER_CONF")"
+}
+
 main() {
   local count=${1:-12} save=${2:-}
   [[ $EUID == 0 ]] || die "run it with sudo"
   [[ $count =~ ^[0-9]{1,2}$ ]] || die "usage: warp-probe [count] [save]"
   [[ -z $save || $save == save ]] || die "usage: warp-probe [count] [save]"
-  [[ -f $CONF ]] || die "no $CONF; make it with warp-chain first"
-  [[ ! $(ip -o link) =~ ': '(chain|wgtun) ]] || die "turn off the VPN first: chain-* and WG Tunnel"
+  [[ -f $CONF && -f $CHAIN_CONF ]] || die "no $CONF or $CHAIN_CONF; make them with warp-chain first"
+  [[ ! $(ip -o link) =~ ': '([a-z]+-)?(chain-|wgtun) ]] || die "turn off the VPN first: chain-* and WG Tunnel"
 
   local gen
   gen="$(dirname "$(readlink -f "$0")")/warp-gen"
@@ -79,10 +111,13 @@ main() {
   SERVER=$(get AllowedIPs "$CONF"); SERVER=${SERVER%/32}
   [[ $SERVER =~ ^[0-9.]+$ ]] || die "AllowedIPs in $CONF is not one server address"
 
+  # the server is always the .1 of the client's network: 10.9.9.6 -> 10.9.9.1
+  SERVER_INSIDE=$(get Address "$CHAIN_CONF" | cut -d/ -f1); SERVER_INSIDE=${SERVER_INSIDE%.*}.1
+
   # the current endpoints first, then random ones
   local -a list=()
   local f i
-  for f in "$CONF_DIR"/warpout-*.conf; do list+=("$(get Endpoint "$f")"); done
+  for f in "$CONF_DIR/$PREFIX"warpout-*.conf; do list+=("$(get Endpoint "$f")"); done
   for (( i = 0; i < count; i++ )); do
     list+=("$(shuf -n 1 -e "${SUBNETS[@]}").$(shuf -i 1-10 -n 1):$(shuf -n 1 -e "${PORTS[@]}")")
   done
@@ -92,8 +127,8 @@ main() {
 
   "$AWG-quick" down "$CONF" > /dev/null 2>&1 || true
   "$AWG-quick" up "$CONF" > /dev/null 2>&1 || die "could not start $IFACE"
-  # shellcheck disable=SC2064
-  trap "'$AWG-quick' down '$CONF' > /dev/null 2>&1 || true" EXIT
+  trap cleanup EXIT
+  make_inner_conf
   ip route add "$WARP_TARGET/32" dev "$IFACE"
 
   echo "testing ${#list[@]} endpoints, about 15 seconds each. server: $SERVER"
@@ -105,10 +140,13 @@ main() {
       printf '%-24s %14s\n' "$endpoint" 'no answer'
       continue
     fi
-    read -r wloss wrtt <<< "$(measure "$WARP_TARGET")"
-    read -r sloss srtt <<< "$(measure "$SERVER")"
+    read -r wloss wrtt <<< "$(measure "$WARP_TARGET" "$IFACE")"
+    sloss=100 srtt=-
+    if restart_inner; then
+      read -r sloss srtt <<< "$(measure "$SERVER_INSIDE" "$INNER")"
+    fi
     printf '%-24s %14s %16s\n' "$endpoint" "$wloss% $wrtt" "$sloss% $srtt"
-    # a server that never answers ping gives 100 for all, then WARP decides
+    # if the server is at 100 everywhere, the WARP column decides
     [[ $wloss == 100 ]] || results+="$sloss $wloss $wrtt $endpoint"$'\n'
   done
 
@@ -120,7 +158,7 @@ main() {
 
   if [[ $save == save ]]; then
     for i in "${!best[@]}"; do
-      f="$CONF_DIR/warpout-$(( i + 1 )).conf"
+      f="$CONF_DIR/${PREFIX}warpout-$(( i + 1 )).conf"
       [[ -f $f ]] || continue
       sed -i "s/^Endpoint = .*/Endpoint = ${best[i]}/" "$f"
       echo "saved to $f"
