@@ -160,7 +160,7 @@ main() {
     [[ $(grep -c "^FwMark = $MARK$" "$outer") == 1 ]] || die "$outer came out wrong"
     [[ $(grep -c "^FwMark = $MARK$" "$inner") == 1 ]] || die "$inner came out wrong"
 
-    echo "chain-$i: WARP entry $(sed -n 's/^Endpoint = //p' "$outer"), looks like ${domains[i - 1]:-?}, server $server"
+    echo "warp-$i: $(sed -n 's/^Endpoint = //p' "$outer"), looks like ${domains[i - 1]:-?}, server $server"
   done
   echo "saved in $dir     for awg-quick"
   echo "         $dir/app for WG Tunnel, QR codes: warp-chain $name qr"
