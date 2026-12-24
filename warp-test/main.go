@@ -276,6 +276,13 @@ func run(dir string, out io.Writer) error {
 }
 
 func main() {
+	// Termux starts programs through the system loader, and then their own path
+	// comes as an extra first argument. A real first argument is an option or a folder
+	if len(os.Args) > 1 {
+		if info, err := os.Stat(os.Args[1]); err == nil && info.Mode().IsRegular() {
+			os.Args = slices.Delete(os.Args, 1, 2)
+		}
+	}
 	flag.Parse()
 	if *url != "" {
 		speedURLs = []string{*url}
