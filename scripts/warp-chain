@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
 
-# makes configs for a Linux client that reaches this server through WARP:
+# makes configs for a client that reaches this server through WARP:
 #
 #   client -> WARP -> this server -> WARP -> website
 #
 # the operator sees only Cloudflare, so a blocked IP of this server doesn't matter
 #
-# usage: warp-chain <name> [count]
+# usage: warp-chain <name> [count]    make the configs
+#        warp-chain <name> qr         show the QR codes of the app/ configs again
+#
 #   first run:  new VPN client <name>_chain + its own WARP account
 #   again:      same client and account, fresh WARP endpoints (when all of them died)
 #
 # result: count (3) pairs in /root/warp-chain/<name>/, each with its own WARP endpoint:
 #   warpout-1.conf   outer tunnel, client -> WARP
 #   chain-1.conf     inner tunnel, client -> this server; starts and stops warpout-1
-# on the client all of them go to /etc/amnezia/amneziawg/, then: awg-quick up chain-1
+# on a Linux client all of them go to /etc/amnezia/amneziawg/, then: awg-quick up chain-1
 # the pairs share the keys: run ONE at a time, the others are spare
+#
+# the same thing for the WG Tunnel app (Android, Windows, Linux, macOS) is in app/:
+#   <name>-server.conf   exit: the tunnel to turn on, with the right MTU
+#   <name>-warp-1.conf   entry: choose it as the entry tunnel of <name>-server
+# it is the same client, so use either the app or awg-quick, never both at once
 #
 # ENDPOINT="ip:port ip:port" uses these addresses instead of random ones, see warp-gen
 #
@@ -46,6 +53,34 @@ find_client() {
   find "$AWG_DIR" -maxdepth 2 -name "$1.conf" -print -quit
 }
 
+# prints the MTU of the inner tunnel for the client config $1
+inner_mtu() {
+  local s4
+  s4=$(sed -nE 's/^S4 = ([0-9]+).*/\1/p' "$1")
+  echo $(( OUTER_MTU - WRAPPING - ${s4:-0} ))
+}
+
+# WG Tunnel joins the tunnels itself, so there are no hooks and no FwMark.
+# ::/0: without it IPv6 would go through the entry only, past the server
+make_app_exit() {
+  sed -E "
+    s|^MTU.*|MTU = $(inner_mtu "$1")|
+    s|^AllowedIPs.*|AllowedIPs = 0.0.0.0/0, ::/0|
+  " "$1"
+}
+
+# shows the QR codes of all configs in the folder $1
+show_qr() {
+  local file
+  for file in "$1"/*.conf; do
+    echo
+    basename "$file" .conf
+    qrencode -t ansiutf8 < "$file"
+    # give time to scan, but only when a person is watching
+    if [[ -t 0 && -t 1 ]]; then read -rp "press Enter to go on "; fi
+  done
+}
+
 # outer tunnel: only the traffic to the server $2 goes into WARP
 make_outer() {
   sed -E "
@@ -60,9 +95,8 @@ make_outer() {
 # PreUp first removes any warpout-* left over from a failed start.
 # the blackhole route wins only when warpout is gone: no direct packets to the server
 make_inner() {
-  local hooks s4 mtu
-  s4=$(sed -nE 's/^S4 = ([0-9]+).*/\1/p' "$1")
-  mtu=$(( OUTER_MTU - WRAPPING - ${s4:-0} ))
+  local hooks mtu
+  mtu=$(inner_mtu "$1")
   hooks="PreUp = for i in {1..9}; do awg-quick down warpout-\$i 2>/dev/null || true; done; awg-quick up warpout-$3"
   hooks+="\nPostUp = ip route add blackhole $2/32 metric 4242"
   hooks+="\nPostDown = ip route del blackhole $2/32 metric 4242"
@@ -77,6 +111,11 @@ main() {
   local name=${1:-} count=${2:-3}
   [[ $name =~ ^[A-Za-z0-9_-]{1,12}$ ]] ||
     die "usage: warp-chain <name> [count]; name: up to 12 latin letters, digits, _ or -"
+  if [[ $count == qr ]]; then
+    [[ -d $OUT_DIR/$name/app ]] || die "no configs for $name yet, run: warp-chain $name"
+    show_qr "$OUT_DIR/$name/app"
+    return 0
+  fi
   [[ $count =~ ^[1-9]$ ]] || die "count must be 1-9"
   local -a fixed
   read -ra fixed <<< "${ENDPOINT:-}"
@@ -105,13 +144,16 @@ main() {
   mapfile -t domains < <(sed -nE 's/^.*, looks like ([a-z0-9.-]+)$/\1/p' <<< "$log")
 
   # :? stops the script if the variable is empty, so rm can't hit anything else
-  rm -f "${dir:?}"/{warpout,chain}*.conf
+  rm -f "${dir:?}"/{warpout,chain}*.conf "${dir:?}"/app/*.conf
+  mkdir -p "$dir/app"
+  make_app_exit "$conf" > "$dir/app/$name-server.conf"
   local i outer inner
   for (( i = 1; i <= count; i++ )); do
     outer="$dir/warpout-$i.conf"
     inner="$dir/chain-$i.conf"
     make_outer "$dir/warp/$name/$name-$i.conf" "$server" > "$outer"
     make_inner "$conf" "$server" "$i" > "$inner"
+    cp "$dir/warp/$name/$name-$i.conf" "$dir/app/$name-warp-$i.conf"
 
     # a changed template must not silently give a config that bypasses WARP
     grep -qx "AllowedIPs = $server/32" "$outer" || die "$outer came out wrong"
@@ -120,7 +162,8 @@ main() {
 
     echo "chain-$i: WARP entry $(sed -n 's/^Endpoint = //p' "$outer"), looks like ${domains[i - 1]:-?}, server $server"
   done
-  echo "saved in $dir"
+  echo "saved in $dir     for awg-quick"
+  echo "         $dir/app for WG Tunnel, QR codes: warp-chain $name qr"
 }
 
 main "$@"
