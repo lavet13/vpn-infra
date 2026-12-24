@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -38,7 +41,7 @@ func (p pings) ms() int {
 	return int(p.total.Milliseconds()) / p.got
 }
 
-var pingNumber int
+var pingNumber atomic.Uint64
 
 // pingOnce sends one packet of size bytes, headers included, and waits for its answer.
 func (t *tunnel) pingOnce(to netip.Addr, size int, wait time.Duration) (time.Duration, bool) {
@@ -48,10 +51,10 @@ func (t *tunnel) pingOnce(to netip.Addr, size int, wait time.Duration) (time.Dur
 	}
 	defer sock.Close()
 
-	pingNumber++
+	number := pingNumber.Add(1)
 	data := make([]byte, max(size-28, 8))
-	binary.BigEndian.PutUint64(data, uint64(pingNumber))
-	message := icmp.Message{Type: ipv4.ICMPTypeEcho, Body: &icmp.Echo{Seq: pingNumber & 0xffff, Data: data}}
+	binary.BigEndian.PutUint64(data, number)
+	message := icmp.Message{Type: ipv4.ICMPTypeEcho, Body: &icmp.Echo{Seq: int(number & 0xffff), Data: data}}
 	packet, err := message.Marshal(nil)
 	if err != nil {
 		return 0, false
@@ -102,27 +105,63 @@ func (t *tunnel) waitReady(to netip.Addr, limit time.Duration) bool {
 	return false
 }
 
+// load sends many pings at once, about 350 KB each way: some networks let a
+// connection start and cut it only after it has carried some data.
+func (t *tunnel) load(to netip.Addr, size int) pings {
+	const workers, each = 20, 15
+	results := make(chan pings)
+	for range workers {
+		go func() { results <- t.ping(to, size, each) }()
+	}
+	var sum pings
+	for range workers {
+		sum.add(<-results)
+	}
+	return sum
+}
+
 // speed downloads for up to limit and returns megabytes per second.
-func (t *tunnel) speed(url string, limit time.Duration) float64 {
-	ctx, cancel := context.WithTimeout(context.Background(), limit+5*time.Second)
+// The addresses are tried in turn: a site may refuse, and that says nothing about the VPN.
+func (t *tunnel) speed(urls []string, limit time.Duration) (float64, error) {
+	var last error
+	for _, url := range urls {
+		speed, err := t.download(url, limit)
+		if err == nil {
+			return speed, nil
+		}
+		last = err
+	}
+	return 0, last
+}
+
+func (t *tunnel) download(url string, limit time.Duration) (float64, error) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// first the time to connect, then, once the file goes, the time to download
+	stop := time.AfterFunc(8*time.Second, cancel)
+	defer stop.Stop()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	client := http.Client{Transport: &http.Transport{DialContext: t.net.DialContext, DisableKeepAlives: true}}
 	response, err := client.Do(request)
 	if err != nil {
-		return 0
+		if ctx.Err() != nil {
+			return 0, errors.New("нет ответа")
+		}
+		return 0, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return 0
+		return 0, fmt.Errorf("HTTP %d", response.StatusCode)
 	}
 
+	stop.Reset(limit)
 	start := time.Now()
-	stop := time.AfterFunc(limit, cancel)
-	defer stop.Stop()
 	bytes, _ := io.Copy(io.Discard, response.Body)
-	return float64(bytes) / 1e6 / time.Since(start).Seconds()
+	if bytes < 100_000 {
+		return 0, fmt.Errorf("пришло только %d КБ", bytes/1000)
+	}
+	return float64(bytes) / 1e6 / time.Since(start).Seconds(), nil
 }

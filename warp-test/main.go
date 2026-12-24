@@ -38,6 +38,12 @@ var ports = strings.Fields(`
 	2408 2506 3138 3476 3581 3854 4177 4198 4233 4500 5279 5956 7103 7152
 	7156 7281 7559 8319 8742 8854 8886`)
 
+var speedURLs = []string{
+	"https://speed.cloudflare.com/__down?bytes=25000000",
+	"https://proof.ovh.net/files/100Mb.dat",
+	"http://speedtest.tele2.net/100MB.zip",
+}
+
 const (
 	maxLoss = 5 // percent; an address that loses more is never recommended
 	keep    = 3 // how many addresses go to the folder best
@@ -46,7 +52,7 @@ const (
 
 var (
 	count   = flag.Int("n", 10, "how many random addresses to test besides those in the files")
-	url     = flag.String("url", "https://speed.cloudflare.com/__down?bytes=100000000", "file for the speed test")
+	url     = flag.String("url", "", "file for the speed test, instead of the usual ones")
 	warpDNS = netip.MustParseAddr("1.0.0.1")
 )
 
@@ -55,10 +61,11 @@ type result struct {
 	answers      bool
 	warp, server pings
 	speed        float64
+	speedErr     error
 }
 
 func (r result) good() bool {
-	return r.answers && r.server.got > 0 && r.warp.loss() <= maxLoss && r.server.loss() <= maxLoss && r.speed > 0
+	return r.answers && r.server.got > 0 && r.warp.loss() <= maxLoss && r.server.loss() <= maxLoss
 }
 
 // test measures one address: first WARP alone, then the server through it.
@@ -87,10 +94,13 @@ func test(endpoint string, warp, server *config) result {
 		return r
 	}
 	r.server = inner.ping(inside, inner.mtu, 20)
-	// some networks cut the connection only after it has carried some data,
-	// so the server is checked again after the download
-	r.speed = inner.speed(*url, 6*time.Second)
-	r.server.add(inner.ping(inside, inner.mtu, 20))
+	r.server.add(inner.load(inside, inner.mtu))
+	if r.server.loss() > maxLoss {
+		return r // already bad, the download would only take time
+	}
+	r.speed, r.speedErr = inner.speed(speedURLs, 6*time.Second)
+	// and once more: the download could have been the last thing that got through
+	r.server.add(inner.load(inside, inner.mtu))
 	return r
 }
 
@@ -102,7 +112,13 @@ func (r result) String() string {
 	if r.server.sent == 0 {
 		return line + "   сервер не отвечает"
 	}
-	line += fmt.Sprintf("  %4d%% %4d мс  %5.1f МБ/с", r.server.loss(), r.server.ms(), r.speed)
+	line += fmt.Sprintf("  %4d%% %4d мс", r.server.loss(), r.server.ms())
+	switch {
+	case r.speed > 0:
+		line += fmt.Sprintf("  %5.1f МБ/с", r.speed)
+	case r.speedErr != nil:
+		line += "  не измерена: " + r.speedErr.Error()
+	}
 	if r.good() {
 		line += "  OK"
 	}
@@ -231,7 +247,12 @@ func run(dir string, out io.Writer) error {
 	if len(good) == 0 {
 		return errors.New("хорошего адреса нет; запусти ещё раз, случайные адреса будут другими")
 	}
-	sort.SliceStable(good, func(i, j int) bool { return good[i].speed > good[j].speed })
+	sort.SliceStable(good, func(i, j int) bool {
+		if good[i].speed != good[j].speed {
+			return good[i].speed > good[j].speed
+		}
+		return good[i].server.ms() < good[j].server.ms()
+	})
 	good = good[:min(keep, len(good))]
 	if err := save(dir, server, warps, good); err != nil {
 		return err
@@ -247,6 +268,9 @@ func run(dir string, out io.Writer) error {
 
 func main() {
 	flag.Parse()
+	if *url != "" {
+		speedURLs = []string{*url}
+	}
 	dir := flag.Arg(0)
 	if dir == "" {
 		dir = "."
