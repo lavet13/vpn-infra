@@ -21,6 +21,9 @@
 # the same thing for the WG Tunnel app (Android, Windows, Linux, macOS) is in app/:
 #   <name>-server.conf   exit: the tunnel to turn on, with the right MTU
 #   <name>-warp-1.conf   entry: choose it as the entry tunnel of <name>-server
+# windows/ has the same files for WG Tunnel on Windows, where the MTU must be at
+# least 1280: the app sets it for IPv6 too, and with less the tunnel does not start
+#
 # it is the same client, so use either the app or awg-quick, never both at once
 #
 # ENDPOINT="ip:port ip:port" uses these addresses instead of random ones, see warp-gen
@@ -42,6 +45,9 @@ readonly MARK=51820
 # 60 bytes = IPv4 (20) + UDP (8) + WireGuard (32), and S4 bytes of AmneziaWG on top
 readonly OUTER_MTU=1280
 readonly WRAPPING=60
+# Windows: the smallest MTU it accepts, and a WARP tunnel that fits it with the wrapping
+readonly WIN_MTU=1280
+readonly WIN_WARP_MTU=1380
 
 die() {
   echo "error: $*" 1>&2
@@ -51,6 +57,11 @@ die() {
 # prints the path of the client config $1, or nothing
 find_client() {
   find "$AWG_DIR" -maxdepth 2 -name "$1.conf" -print -quit
+}
+
+# prints the config $1 with the MTU $2
+with_mtu() {
+  sed "s/^MTU.*/MTU = $2/" "$1"
 }
 
 # prints the MTU of the inner tunnel for the client config $1
@@ -144,9 +155,10 @@ main() {
   mapfile -t domains < <(sed -nE 's/^.*, looks like ([a-z0-9.-]+)$/\1/p' <<< "$log")
 
   # :? stops the script if the variable is empty, so rm can't hit anything else
-  rm -f "${dir:?}"/{warpout,chain}*.conf "${dir:?}"/app/*.conf
-  mkdir -p "$dir/app"
+  rm -f "${dir:?}"/{warpout,chain}*.conf "${dir:?}"/{app,windows}/*.conf
+  mkdir -p "$dir/app" "$dir/windows"
   make_app_exit "$conf" > "$dir/app/$name-server.conf"
+  with_mtu "$dir/app/$name-server.conf" "$WIN_MTU" > "$dir/windows/$name-server.conf"
   local i outer inner
   for (( i = 1; i <= count; i++ )); do
     outer="$dir/warpout-$i.conf"
@@ -154,6 +166,7 @@ main() {
     make_outer "$dir/warp/$name/$name-$i.conf" "$server" > "$outer"
     make_inner "$conf" "$server" "$i" > "$inner"
     cp "$dir/warp/$name/$name-$i.conf" "$dir/app/$name-warp-$i.conf"
+    with_mtu "$dir/app/$name-warp-$i.conf" "$WIN_WARP_MTU" > "$dir/windows/$name-warp-$i.conf"
 
     # a changed template must not silently give a config that bypasses WARP
     grep -qx "AllowedIPs = $server/32" "$outer" || die "$outer came out wrong"
@@ -163,7 +176,8 @@ main() {
     echo "warp-$i: $(sed -n 's/^Endpoint = //p' "$outer"), looks like ${domains[i - 1]:-?}, server $server"
   done
   echo "saved in $dir     for awg-quick"
-  echo "         $dir/app for WG Tunnel, QR codes: warp-chain $name qr"
+  echo "         $dir/windows for WG Tunnel on Windows"
+  echo "         $dir/app for WG Tunnel elsewhere, QR codes: warp-chain $name qr"
 }
 
 main "$@"
