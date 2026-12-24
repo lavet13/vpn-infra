@@ -10,6 +10,8 @@
 #   WARP     you -> Cloudflare                (ping 1.0.0.1)
 #   SERVER   you -> Cloudflare -> your server (ping inside the VPN, so it is UDP:
 #            an ordinary ping can be fine while the VPN loses most packets)
+# the best three have the least loss, then the shortest time to the server
+#
 # WARP bad                  the endpoint is bad for your network: take another one
 # WARP good, SERVER bad     the way from Cloudflare to the server is bad
 #
@@ -149,7 +151,8 @@ main() {
     fi
     printf '%-24s %14s %16s\n' "$endpoint" "$wloss% $wrtt" "$sloss% $srtt"
     (( sloss > MAX_LOSS )) || server_ok=1
-    (( wloss > MAX_LOSS )) || results+="$sloss $wloss $wrtt $endpoint"$'\n'
+    # the time to the server covers the whole path; without it only WARP counts
+    (( wloss > MAX_LOSS )) || results+="$sloss $wloss ${srtt/#-/$wrtt} $endpoint"$'\n'
   done
 
   local -a best
@@ -158,7 +161,8 @@ main() {
   echo
   echo "best: ${best[*]}"
   if (( server_ok )); then
-    echo "new configs with these addresses, on the server: ENDPOINT=\"${best[*]}\" warp-gen <name>"
+    echo "new configs with these addresses, on the server:"
+    echo "  ENDPOINT=\"${best[*]}\" warp-chain <name>"
   else
     echo "but the way to the server is bad through ALL of them: use another server" 1>&2
   fi
