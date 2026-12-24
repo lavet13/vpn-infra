@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+
+# finds good WARP endpoints for the chains made by warp-chain.
+# runs on the Linux CLIENT, as root, with all chains down
+#
+# usage: warp-probe [count]    test the current endpoints + count (12) random ones
+#        warp-probe [count] save    also write the best three to warpout-1..3.conf
+#
+# for each endpoint it measures the packet loss twice:
+#   WARP     you -> Cloudflare                (ping 1.0.0.1)
+#   SERVER   you -> Cloudflare -> your server (ping the server's own address)
+# WARP bad                  the endpoint is bad for your network: take another one
+# WARP good, SERVER bad     the way from Cloudflare to the server is bad
+#
+# needs: awg, awg-quick, ping; the endpoint lists are read from warp-gen nearby
+
+set -euo pipefail
+
+readonly CONF_DIR=${CONF_DIR:-/etc/amnezia/amneziawg}
+readonly AWG=${AWG:-awg}
+readonly IFACE=warpout-1
+readonly CONF="$CONF_DIR/$IFACE.conf"
+readonly WARP_TARGET=1.0.0.1
+readonly PINGS=30
+
+die() {
+  echo "error: $*" 1>&2
+  exit 1
+}
+
+# prints the value of the key $1 from the config $2
+get() {
+  sed -nE "s/^$1 = //p" "$2"
+}
+
+# prints "loss rtt" for the address $1, for example "10 105"
+measure() {
+  local out loss rtt
+  # -i 0.2: 5 packets a second; -s 1000: a data-sized packet; ping fails on 100% loss
+  out=$(ping -I "$IFACE" -n -q -c "$PINGS" -i 0.2 -W 1 -s 1000 "$1" 2> /dev/null) || true
+  loss=$(sed -nE 's/.* ([0-9]+)(\.[0-9]+)?% packet loss.*/\1/p' <<< "$out")
+  rtt=$(sed -nE 's|^rtt [^=]*= [0-9.]+/([0-9]+).*|\1|p' <<< "$out")
+  echo "${loss:-100} ${rtt:--}"
+}
+
+# the peer is removed and added again: that forces a new handshake
+use_endpoint() {
+  "$AWG" set "$IFACE" peer "$PEER" remove
+  "$AWG" set "$IFACE" peer "$PEER" endpoint "$1" persistent-keepalive 25 \
+    allowed-ips "$SERVER/32,$WARP_TARGET/32"
+}
+
+# waits up to 8 seconds for the handshake
+wait_handshake() {
+  local i
+  for (( i = 0; i < 8; i++ )); do
+    ping -I "$IFACE" -n -q -c 1 -W 1 "$WARP_TARGET" > /dev/null 2>&1 && return 0
+    # the time of the last handshake, 0 = there was none
+    [[ $("$AWG" show "$IFACE" latest-handshakes | awk '{print $2}') -gt 0 ]] && return 0
+  done
+  return 1
+}
+
+main() {
+  local count=${1:-12} save=${2:-}
+  [[ $EUID == 0 ]] || die "run it with sudo"
+  [[ $count =~ ^[0-9]{1,2}$ ]] || die "usage: warp-probe [count] [save]"
+  [[ -z $save || $save == save ]] || die "usage: warp-probe [count] [save]"
+  [[ -f $CONF ]] || die "no $CONF; make it with warp-chain first"
+  [[ ! $(ip -o link) =~ ': '(chain|wgtun) ]] || die "turn off the VPN first: chain-* and WG Tunnel"
+
+  local gen
+  gen="$(dirname "$(readlink -f "$0")")/warp-gen"
+  [[ -f $gen ]] || die "warp-gen must be in the same folder"
+  # shellcheck source=/dev/null
+  source <(sed -n '/^readonly SUBNETS=(/,/^)/p; /^readonly PORTS=(/,/^)/p' "$gen")
+
+  PEER=$(get PublicKey "$CONF")
+  SERVER=$(get AllowedIPs "$CONF"); SERVER=${SERVER%/32}
+  [[ $SERVER =~ ^[0-9.]+$ ]] || die "AllowedIPs in $CONF is not one server address"
+
+  # the current endpoints first, then random ones
+  local -a list=()
+  local f i
+  for f in "$CONF_DIR"/warpout-*.conf; do list+=("$(get Endpoint "$f")"); done
+  for (( i = 0; i < count; i++ )); do
+    list+=("$(shuf -n 1 -e "${SUBNETS[@]}").$(shuf -i 1-10 -n 1):$(shuf -n 1 -e "${PORTS[@]}")")
+  done
+
+  # drop repeats, keep the order
+  mapfile -t list < <(printf '%s\n' "${list[@]}" | awk '!seen[$0]++')
+
+  "$AWG-quick" down "$CONF" > /dev/null 2>&1 || true
+  "$AWG-quick" up "$CONF" > /dev/null 2>&1 || die "could not start $IFACE"
+  # shellcheck disable=SC2064
+  trap "'$AWG-quick' down '$CONF' > /dev/null 2>&1 || true" EXIT
+  ip route add "$WARP_TARGET/32" dev "$IFACE"
+
+  echo "testing ${#list[@]} endpoints, about 15 seconds each. server: $SERVER"
+  printf '%-24s %14s %16s\n' ENDPOINT 'WARP loss/ms' 'SERVER loss/ms'
+  local endpoint wloss wrtt sloss srtt results=""
+  for endpoint in "${list[@]}"; do
+    use_endpoint "$endpoint"
+    if ! wait_handshake; then
+      printf '%-24s %14s\n' "$endpoint" 'no answer'
+      continue
+    fi
+    read -r wloss wrtt <<< "$(measure "$WARP_TARGET")"
+    read -r sloss srtt <<< "$(measure "$SERVER")"
+    printf '%-24s %14s %16s\n' "$endpoint" "$wloss% $wrtt" "$sloss% $srtt"
+    # a server that never answers ping gives 100 for all, then WARP decides
+    [[ $wloss == 100 ]] || results+="$sloss $wloss $wrtt $endpoint"$'\n'
+  done
+
+  local -a best
+  mapfile -t best < <(sort -n -k1,1 -k2,2 -k3,3 <<< "$results" | awk 'NF && !seen[$4]++ {print $4}' | head -3)
+  (( ${#best[@]} > 0 )) || die "no endpoint answered"
+  echo
+  echo "best: ${best[*]}"
+
+  if [[ $save == save ]]; then
+    for i in "${!best[@]}"; do
+      f="$CONF_DIR/warpout-$(( i + 1 )).conf"
+      [[ -f $f ]] || continue
+      sed -i "s/^Endpoint = .*/Endpoint = ${best[i]}/" "$f"
+      echo "saved to $f"
+    done
+  fi
+}
+
+main "$@"
