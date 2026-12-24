@@ -10,3 +10,6 @@ wgcf-account.toml
 account.json
 # архивы установщика с ключами
 *.tar.gz
+warp-test/warp-test
+warp-test/*.exe
+warp-test.txt
