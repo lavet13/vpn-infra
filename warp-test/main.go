@@ -4,7 +4,7 @@
 // with the files that warp-chain makes in app/ or windows/. Everything runs inside
 // the program, so it needs no installation and no administrator rights.
 //
-//	warp-test [-n 10] [folder with *-server.conf and *-warp-*.conf]
+//	warp-test [-n 10] [-best 5] [folder with *-server.conf and *-warp-*.conf]
 package main
 
 import (
@@ -46,12 +46,12 @@ var speedURLs = []string{
 
 const (
 	maxLoss = 5 // percent; an address that loses more is never recommended
-	keep    = 3 // how many addresses go to the folder best
 	bestDir = "best"
 )
 
 var (
 	count   = flag.Int("n", 10, "how many random addresses to test besides those in the files")
+	keep    = flag.Int("best", 5, "how many of the best configs to save")
 	url     = flag.String("url", "", "file for the speed test, instead of the usual ones")
 	warpDNS = netip.MustParseAddr("1.0.0.1")
 )
@@ -253,7 +253,7 @@ func run(dir string, out io.Writer) error {
 		}
 		return good[i].server.ms() < good[j].server.ms()
 	})
-	good = good[:min(keep, len(good))]
+	good = good[:min(max(*keep, 1), len(good))]
 	if err := save(dir, server, warps, good); err != nil {
 		return err
 	}
