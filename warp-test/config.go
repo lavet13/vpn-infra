@@ -103,6 +103,21 @@ func readConfig(path string) (*config, error) {
 	return c, nil
 }
 
+// withI1 returns the same config with another disguise; an empty one changes nothing.
+func (c *config) withI1(i1 string) *config {
+	if i1 == "" {
+		return c
+	}
+	other := *c
+	other.device = []string{"i1=" + i1}
+	for _, line := range c.device {
+		if !strings.HasPrefix(line, "i1=") {
+			other.device = append(other.device, line)
+		}
+	}
+	return &other
+}
+
 // settings puts the lines in the order the library wants: public_key starts a peer.
 func (c *config) settings(endpoint string) string {
 	var public string

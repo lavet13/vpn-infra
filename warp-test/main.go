@@ -78,6 +78,7 @@ func (r result) good() bool {
 type entry struct {
 	endpoint string
 	config   *config
+	i1, site string // a new disguise and the site it looks like; empty: the file's own
 }
 
 // path is an open connection: outer goes to WARP, inner goes through it to the server.
@@ -99,7 +100,7 @@ func (p *path) stop() {
 // p shows how far it got: outer is set when WARP answers, inner never without it.
 func connect(e entry, server *config) (p *path, ok bool) {
 	p = &path{}
-	outer, err := startTunnel(e.config, e.endpoint, conn.NewDefaultBind())
+	outer, err := startTunnel(e.config.withI1(e.i1), e.endpoint, conn.NewDefaultBind())
 	if err != nil {
 		return p, false
 	}
@@ -142,6 +143,13 @@ func test(e entry, server *config) result {
 }
 
 func (r result) String() string {
+	if r.site != "" {
+		return r.line() + "  (" + r.site + ")"
+	}
+	return r.line()
+}
+
+func (r result) line() string {
 	if !r.answers {
 		return fmt.Sprintf("%-22s  не отвечает", r.endpoint)
 	}
@@ -218,24 +226,33 @@ func vpnIsOn(configs ...*config) bool {
 func fromFiles(warps []*config) []entry {
 	var list []entry
 	for _, warp := range warps {
-		list = append(list, entry{warp.endpoint, warp})
+		list = append(list, entry{endpoint: warp.endpoint, config: warp})
 	}
 	return list
 }
 
 // randomEntries makes up addresses that are not in tested yet, each with one of the
-// files in turn.
-func randomEntries(warps []*config, tested map[string]bool) []entry {
+// files in turn. With fresh, each also gets a new disguise instead of the file's.
+func randomEntries(warps []*config, tested map[string]bool, fresh bool) ([]entry, error) {
 	var list []entry
 	for i := range *count {
 		endpoint := fmt.Sprintf("%s.%d:%s", subnets[rand.IntN(len(subnets))], 1+rand.IntN(10),
 			ports[rand.IntN(len(ports))])
-		if !tested[endpoint] {
-			tested[endpoint] = true
-			list = append(list, entry{endpoint, warps[i%len(warps)]})
+		if tested[endpoint] {
+			continue
 		}
+		tested[endpoint] = true
+		e := entry{endpoint: endpoint, config: warps[i%len(warps)]}
+		if fresh {
+			var err error
+			e.site = sites[rand.IntN(len(sites))]
+			if e.i1, err = newDisguise(e.site); err != nil {
+				return nil, err
+			}
+		}
+		list = append(list, e)
 	}
-	return list
+	return list, nil
 }
 
 // spread keeps the order but takes one address from each range first: when a
@@ -259,7 +276,11 @@ func spread(good []result) []result {
 	return sorted
 }
 
-var endpointLine = regexp.MustCompile(`(?m)^Endpoint *=.*$`)
+var (
+	endpointLine = regexp.MustCompile(`(?m)^Endpoint *=.*$`)
+	i1Line       = regexp.MustCompile(`(?m)^I1 *=.*\n`)
+	firstSection = regexp.MustCompile(`(?m)^\[Interface\].*\n`)
+)
 
 // save writes the server config and the best entries to the folder best, ready to import.
 func save(dir string, server *config, best []result) error {
@@ -280,12 +301,16 @@ func save(dir string, server *config, best []result) error {
 	}
 	name := strings.TrimSuffix(base, "-server.conf")
 	for i, r := range best {
-		// the same file that was tested with this address: files differ in the site they look like
+		// the same file and disguise that were tested with this address
 		text, err := os.ReadFile(r.config.path)
 		if err != nil {
 			return err
 		}
 		text = endpointLine.ReplaceAll(text, []byte("Endpoint = "+r.endpoint))
+		if r.i1 != "" {
+			text = i1Line.ReplaceAll(text, nil)
+			text = firstSection.ReplaceAll(text, []byte("${0}I1 = "+r.i1+"\n"))
+		}
 		if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("%s-warp-%d.conf", name, i+1)), text, 0o600); err != nil {
 			return err
 		}
@@ -395,10 +420,17 @@ func run(dir string, out io.Writer) error {
 	for _, e := range list {
 		tested[e.endpoint] = true
 	}
-	list = append(list, randomEntries(warps, tested)...)
+	random, err := randomEntries(warps, tested, false)
+	if err != nil {
+		return err
+	}
+	list = append(list, random...)
 	empty := 0
 	for n := 1; !s.finished() && len(list) > 0 && empty < giveUp; n++ {
 		fmt.Fprintf(out, "\nКруг %d, найдено %d из %d\n", n, len(s.best), want)
+		if n > 1 {
+			fmt.Fprintln(out, "Маскировка у каждого адреса новая, сайт указан в скобках.")
+		}
 		some, err := s.round(list)
 		if err != nil {
 			return err
@@ -408,7 +440,10 @@ func run(dir string, out io.Writer) error {
 		} else {
 			empty++
 		}
-		list = randomEntries(warps, tested)
+		// the disguises from the files had their chance in the first round
+		if list, err = randomEntries(warps, tested, true); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintln(out)
