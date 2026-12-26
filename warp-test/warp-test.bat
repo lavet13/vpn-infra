@@ -30,7 +30,17 @@ if not defined N set "N=10"
 for /f "delims=0123456789" %%a in ("%N%") do goto badn
 echo.
 
-warp-test.exe -best %BEST% -n %N%
+:asklong
+set "LONG=5"
+echo Сколько минут держать каждый хороший адрес, чтобы отсеять те, что потом обрываются.
+echo Лучше не меньше 4. При 5 минутах и 5 конфигах вся проверка идёт около 30 минут.
+echo 0 - без долгой проверки.
+set /p "LONG=-long (5): "
+if not defined LONG set "LONG=5"
+for /f "delims=0123456789" %%a in ("%LONG%") do goto badlong
+echo.
+
+warp-test.exe -best %BEST% -n %N% -long %LONG%
 exit /b
 
 :badbest
@@ -42,6 +52,11 @@ goto askbest
 echo Нужно целое число, например 20.
 echo.
 goto askn
+
+:badlong
+echo Нужно целое число, например 10.
+echo.
+goto asklong
 
 :noexe
 echo Нет файла warp-test.exe. Положи его в эту же папку:

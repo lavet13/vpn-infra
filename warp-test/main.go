@@ -4,7 +4,7 @@
 // with the files that warp-chain makes in app/ or windows/. Everything runs inside
 // the program, so it needs no installation and no administrator rights.
 //
-//	warp-test [-n 10] [-best 5] [folder with *-server.conf and *-warp-*.conf]
+//	warp-test [-n 10] [-best 5] [-long 5] [folder with *-server.conf and *-warp-*.conf]
 package main
 
 import (
@@ -44,6 +44,9 @@ var speedURLs = []string{
 	"http://speedtest.tele2.net/100MB.zip",
 }
 
+// what the long test opens every minute; small, because mobile data costs money
+var pageURLs = []string{"https://speed.cloudflare.com/__down?bytes=5000000"}
+
 const (
 	maxLoss = 5 // percent; an address that loses more is never recommended
 	bestDir = "best"
@@ -52,12 +55,13 @@ const (
 var (
 	count   = flag.Int("n", 10, "how many random addresses to test besides those in the files")
 	keep    = flag.Int("best", 5, "how many of the best configs to save")
+	long    = flag.Int("long", 5, "minutes to keep each good address open; 0: no long test")
 	url     = flag.String("url", "", "file for the speed test, instead of the usual ones")
 	warpDNS = netip.MustParseAddr("1.0.0.1")
 )
 
 type result struct {
-	endpoint     string
+	entry
 	answers      bool
 	warp, server pings
 	speed        float64
@@ -68,39 +72,70 @@ func (r result) good() bool {
 	return r.answers && r.server.got > 0 && r.warp.loss() <= maxLoss && r.server.loss() <= maxLoss
 }
 
-// test measures one address: first WARP alone, then the server through it.
-func test(endpoint string, warp, server *config) result {
-	r := result{endpoint: endpoint}
-	outer, err := startTunnel(warp, endpoint, conn.NewDefaultBind())
-	if err != nil {
-		return r
-	}
-	defer outer.stop()
-	if r.answers = outer.waitReady(warpDNS, 8*time.Second); !r.answers {
-		return r
-	}
-	r.warp = outer.ping(warpDNS, 1000, 20)
+// entry is a WARP address together with the file whose keys and disguise it is used with.
+type entry struct {
+	endpoint string
+	config   *config
+}
 
-	inner, err := startTunnel(server, server.endpoint, &innerBind{outer: outer})
-	if err != nil {
-		return r
+// path is an open connection: outer goes to WARP, inner goes through it to the server.
+type path struct {
+	outer, inner *tunnel
+	inside       netip.Addr // the server's address in its own VPN
+}
+
+func (p *path) stop() {
+	if p.inner != nil {
+		p.inner.stop()
 	}
-	defer inner.stop()
+	if p.outer != nil {
+		p.outer.stop()
+	}
+}
+
+// connect opens the whole path. If something does not answer, ok is false, and
+// p shows how far it got: outer is set when WARP answers, inner never without it.
+func connect(e entry, server *config) (p *path, ok bool) {
+	p = &path{}
+	outer, err := startTunnel(e.config, e.endpoint, conn.NewDefaultBind())
+	if err != nil {
+		return p, false
+	}
+	if !outer.waitReady(warpDNS, 8*time.Second) {
+		outer.stop()
+		return p, false
+	}
+	p.outer = outer
+	if p.inner, err = startTunnel(server, server.endpoint, &innerBind{outer: outer}); err != nil {
+		return p, false
+	}
 	// the server is always the .1 of the client's network: 10.9.9.6 -> 10.9.9.1
 	ip := server.addr.As4()
 	ip[3] = 1
-	inside := netip.AddrFrom4(ip)
-	if !inner.waitReady(inside, 8*time.Second) {
+	p.inside = netip.AddrFrom4(ip)
+	return p, p.inner.waitReady(p.inside, 8*time.Second)
+}
+
+// test measures one address: first WARP alone, then the server through it.
+func test(e entry, server *config) result {
+	r := result{entry: e}
+	p, ok := connect(e, server)
+	defer p.stop()
+	if r.answers = p.outer != nil; !r.answers {
 		return r
 	}
-	r.server = inner.ping(inside, inner.mtu, 20)
-	r.server.add(inner.load(inside, inner.mtu))
+	r.warp = p.outer.ping(warpDNS, 1000, 20)
+	if !ok {
+		return r
+	}
+	r.server = p.inner.ping(p.inside, p.inner.mtu, 20)
+	r.server.add(p.inner.load(p.inside, p.inner.mtu))
 	if r.server.loss() > maxLoss {
 		return r // already bad, the download would only take time
 	}
-	r.speed, r.speedErr = inner.speed(speedURLs, 6*time.Second)
+	r.speed, r.speedErr = p.inner.speed(speedURLs, 6*time.Second)
 	// and once more: the download could have been the last thing that got through
-	r.server.add(inner.load(inside, inner.mtu))
+	r.server.add(p.inner.load(p.inside, p.inner.mtu))
 	return r
 }
 
@@ -177,28 +212,50 @@ func vpnIsOn(configs ...*config) bool {
 	})
 }
 
-func endpoints(warps []*config) []string {
-	var list []string
-	for _, warp := range warps {
-		list = append(list, warp.endpoint)
-	}
-	for range *count {
-		list = append(list, fmt.Sprintf("%s.%d:%s",
-			subnets[rand.IntN(len(subnets))], 1+rand.IntN(10), ports[rand.IntN(len(ports))]))
-	}
-	var unique []string
-	for _, endpoint := range list {
-		if !slices.Contains(unique, endpoint) {
-			unique = append(unique, endpoint)
+// entries lists what to test: every file as it is, then random addresses, each
+// with one of the files in turn.
+func entries(warps []*config) []entry {
+	var list []entry
+	add := func(endpoint string, c *config) {
+		if !slices.ContainsFunc(list, func(e entry) bool { return e.endpoint == endpoint }) {
+			list = append(list, entry{endpoint, c})
 		}
 	}
-	return unique
+	for _, warp := range warps {
+		add(warp.endpoint, warp)
+	}
+	for i := range *count {
+		add(fmt.Sprintf("%s.%d:%s", subnets[rand.IntN(len(subnets))], 1+rand.IntN(10),
+			ports[rand.IntN(len(ports))]), warps[i%len(warps)])
+	}
+	return list
+}
+
+// spread keeps the order but takes one address from each range first: when a
+// network blocks a range, the spare addresses from another one still work.
+func spread(good []result) []result {
+	var sorted []result
+	for len(good) > 0 {
+		seen := map[string]bool{}
+		var rest []result
+		for _, r := range good {
+			part := strings.SplitN(r.endpoint, ".", 3)
+			if name := part[0] + "." + part[1]; !seen[name] {
+				seen[name] = true
+				sorted = append(sorted, r)
+			} else {
+				rest = append(rest, r)
+			}
+		}
+		good = rest
+	}
+	return sorted
 }
 
 var endpointLine = regexp.MustCompile(`(?m)^Endpoint *=.*$`)
 
 // save writes the server config and the best entries to the folder best, ready to import.
-func save(dir string, server *config, warps []*config, best []result) error {
+func save(dir string, server *config, best []result) error {
 	out := filepath.Join(dir, bestDir)
 	if err := os.RemoveAll(out); err != nil {
 		return err
@@ -216,8 +273,8 @@ func save(dir string, server *config, warps []*config, best []result) error {
 	}
 	name := strings.TrimSuffix(base, "-server.conf")
 	for i, r := range best {
-		// another entry for each file: they differ in the site they look like
-		text, err := os.ReadFile(warps[i%len(warps)].path)
+		// the same file that was tested with this address: files differ in the site they look like
+		text, err := os.ReadFile(r.config.path)
 		if err != nil {
 			return err
 		}
@@ -238,15 +295,15 @@ func run(dir string, out io.Writer) error {
 		return errors.New("сначала выключи VPN в WG Tunnel")
 	}
 
-	list := endpoints(warps)
+	list := entries(warps)
 	host, _, _ := net.SplitHostPort(server.endpoint)
 	fmt.Fprintf(out, "Сервер %s, адресов WARP: %d, до %d минут. Все VPN должны быть выключены.\n\n",
 		host, len(list), len(list)/2+1)
 	fmt.Fprintf(out, "%-22s  %-13s  %-13s  %s\n", "АДРЕС WARP", "ДО WARP", "ДО СЕРВЕРА", "СКОРОСТЬ")
 
 	var good []result
-	for _, endpoint := range list {
-		r := test(endpoint, warps[0], server)
+	for _, e := range list {
+		r := test(e, server)
 		fmt.Fprintln(out, r)
 		if r.good() {
 			good = append(good, r)
@@ -262,17 +319,60 @@ func run(dir string, out io.Writer) error {
 		}
 		return good[i].server.ms() < good[j].server.ms()
 	})
-	good = good[:min(max(*keep, 1), len(good))]
-	if err := save(dir, server, warps, good); err != nil {
+	good = spread(good)
+	limit := max(*keep, 1)
+
+	var best []result
+	if *long <= 0 {
+		best = good[:min(limit, len(good))]
+		if err := save(dir, server, best); err != nil {
+			return err
+		}
+	} else if best, err = longTests(dir, server, good, limit, out); err != nil {
 		return err
 	}
+
 	var names []string
-	for _, r := range good {
+	for _, r := range best {
 		names = append(names, r.endpoint)
 	}
 	fmt.Fprintf(out, "Лучшие: %s\nГотовые конфиги в папке %s: удали старые туннели из WG Tunnel и добавь эти.\n",
 		strings.Join(names, " "), filepath.Join(dir, bestDir))
 	return nil
+}
+
+// longTests keeps the good addresses open one after another until enough of them hold.
+func longTests(dir string, server *config, good []result, limit int, out io.Writer) ([]result, error) {
+	fmt.Fprintf(out, "Долгая проверка: по %d мин на адрес, пока не наберётся %d хороших. Оборвавшиеся отсеиваются.\n"+
+		"Можно прервать (Ctrl+C): прошедшие проверку уже сохранены в папке %s.\n\n",
+		*long, min(limit, len(good)), bestDir)
+	var best []result
+	serverSilent := 0
+	for _, r := range good {
+		l := testLong(r.entry, server, time.Duration(*long)*time.Minute)
+		fmt.Fprintln(out, l)
+		if l.died() && l.warpLive {
+			serverSilent++
+		}
+		if !l.good() {
+			continue
+		}
+		best = append(best, r)
+		if err := save(dir, server, best); err != nil {
+			return nil, err
+		}
+		if len(best) == limit {
+			break
+		}
+	}
+	fmt.Fprintln(out)
+	if len(best) == 0 {
+		if serverSilent > len(good)/2 {
+			return nil, errors.New("WARP работает, а сервер через него пропадает: попробуй конфиги другого сервера")
+		}
+		return nil, errors.New("ни один адрес не выдержал долгую проверку; запусти ещё раз, случайные адреса будут другими")
+	}
+	return best, nil
 }
 
 func main() {
@@ -286,6 +386,7 @@ func main() {
 	flag.Parse()
 	if *url != "" {
 		speedURLs = []string{*url}
+		pageURLs = speedURLs
 	}
 	dir := flag.Arg(0)
 	if dir == "" {
