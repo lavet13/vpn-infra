@@ -72,11 +72,14 @@ func (r longResult) String() string {
 	case r.died():
 		return line + "оборвался через " + lasted + ": WARP не отвечает"
 	}
-	line += fmt.Sprintf("%s  потери %d%%, самая долгая пауза %.0f с", lasted, r.loss, r.silence.Seconds())
-	if r.good() {
-		line += "  OK"
+	line += fmt.Sprintf("%s  потери %d%%, самая долгая пауза %.1f с", lasted, r.loss, r.silence.Seconds())
+	switch {
+	case r.loss > maxLoss:
+		return line + fmt.Sprintf("  не подходит: потери больше %d%%", maxLoss)
+	case r.silence > maxSilence:
+		return line + fmt.Sprintf("  не подходит: пауза дольше %.0f с", maxSilence.Seconds())
 	}
-	return line
+	return line + "  OK"
 }
 
 // testLong keeps one connection open for limit. A short test misses the usual trouble:

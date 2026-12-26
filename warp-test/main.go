@@ -4,7 +4,7 @@
 // with the files that warp-chain makes in app/ or windows/. Everything runs inside
 // the program, so it needs no installation and no administrator rights.
 //
-//	warp-test [-n 10] [-best 5] [-long 5] [folder with *-server.conf and *-warp-*.conf]
+//	warp-test [-n 10] [-best 5] [-long 5] [-max 0] [folder with *-server.conf and *-warp-*.conf]
 package main
 
 import (
@@ -49,13 +49,15 @@ var pageURLs = []string{"https://speed.cloudflare.com/__down?bytes=5000000"}
 
 const (
 	maxLoss = 5 // percent; an address that loses more is never recommended
+	giveUp  = 3 // rounds in a row without a single good address
 	bestDir = "best"
 )
 
 var (
-	count   = flag.Int("n", 10, "how many random addresses to test besides those in the files")
+	count   = flag.Int("n", 10, "how many random addresses to test in one round")
 	keep    = flag.Int("best", 5, "how many of the best configs to save")
 	long    = flag.Int("long", 5, "minutes to keep each good address open; 0: no long test")
+	most    = flag.Int("max", 0, "minutes after which no new address is tested; 0: enough for -best and -long")
 	url     = flag.String("url", "", "file for the speed test, instead of the usual ones")
 	warpDNS = netip.MustParseAddr("1.0.0.1")
 )
@@ -212,21 +214,26 @@ func vpnIsOn(configs ...*config) bool {
 	})
 }
 
-// entries lists what to test: every file as it is, then random addresses, each
-// with one of the files in turn.
-func entries(warps []*config) []entry {
+// fromFiles lists every WARP file as it is.
+func fromFiles(warps []*config) []entry {
 	var list []entry
-	add := func(endpoint string, c *config) {
-		if !slices.ContainsFunc(list, func(e entry) bool { return e.endpoint == endpoint }) {
-			list = append(list, entry{endpoint, c})
-		}
-	}
 	for _, warp := range warps {
-		add(warp.endpoint, warp)
+		list = append(list, entry{warp.endpoint, warp})
 	}
+	return list
+}
+
+// randomEntries makes up addresses that are not in tested yet, each with one of the
+// files in turn.
+func randomEntries(warps []*config, tested map[string]bool) []entry {
+	var list []entry
 	for i := range *count {
-		add(fmt.Sprintf("%s.%d:%s", subnets[rand.IntN(len(subnets))], 1+rand.IntN(10),
-			ports[rand.IntN(len(ports))]), warps[i%len(warps)])
+		endpoint := fmt.Sprintf("%s.%d:%s", subnets[rand.IntN(len(subnets))], 1+rand.IntN(10),
+			ports[rand.IntN(len(ports))])
+		if !tested[endpoint] {
+			tested[endpoint] = true
+			list = append(list, entry{endpoint, warps[i%len(warps)]})
+		}
 	}
 	return list
 }
@@ -286,6 +293,81 @@ func save(dir string, server *config, best []result) error {
 	return nil
 }
 
+// search is one run of the program: it goes on until it has enough addresses.
+type search struct {
+	dir      string
+	server   *config
+	want     int
+	deadline time.Time
+	out      io.Writer
+	best     []result
+	// how many times WARP answered, and how many of them the server behind it did not:
+	// if that is the usual case, new addresses do not help
+	warpLive, serverSilent int
+}
+
+func (s *search) finished() bool { return len(s.best) >= s.want || time.Now().After(s.deadline) }
+
+// keep adds an address to the best and saves at once, so stopping the program loses nothing.
+func (s *search) keep(r result) error {
+	s.best = append(s.best, r)
+	return save(s.dir, s.server, s.best)
+}
+
+// round tests the list: every address for a few seconds, then the good ones for long.
+// It tells whether at least one passed the short test.
+func (s *search) round(list []entry) (bool, error) {
+	fmt.Fprintf(s.out, "%-22s  %-13s  %-13s  %s\n", "АДРЕС WARP", "ДО WARP", "ДО СЕРВЕРА", "СКОРОСТЬ")
+	var good []result
+	for _, e := range list {
+		if time.Now().After(s.deadline) {
+			break
+		}
+		r := test(e, s.server)
+		fmt.Fprintln(s.out, r)
+		if r.good() {
+			good = append(good, r)
+		}
+		if r.answers && r.warp.loss() <= maxLoss {
+			s.warpLive++
+			if r.server.got == 0 {
+				s.serverSilent++
+			}
+		}
+	}
+	fmt.Fprintln(s.out)
+	sort.SliceStable(good, func(i, j int) bool {
+		if good[i].speed != good[j].speed {
+			return good[i].speed > good[j].speed
+		}
+		return good[i].server.ms() < good[j].server.ms()
+	})
+	good = spread(good)
+
+	if *long > 0 && len(good) > 0 {
+		fmt.Fprintf(s.out, "Долгая проверка: по %d мин на адрес.\n", *long)
+	}
+	for _, r := range good {
+		if s.finished() {
+			break
+		}
+		if *long > 0 {
+			l := testLong(r.entry, s.server, time.Duration(*long)*time.Minute)
+			fmt.Fprintln(s.out, l)
+			if !l.good() {
+				if l.died() && l.warpLive {
+					s.serverSilent++
+				}
+				continue
+			}
+		}
+		if err := s.keep(r); err != nil {
+			return true, err
+		}
+	}
+	return len(good) > 0, nil
+}
+
 func run(dir string, out io.Writer) error {
 	server, warps, err := findConfigs(dir)
 	if err != nil {
@@ -295,84 +377,54 @@ func run(dir string, out io.Writer) error {
 		return errors.New("сначала выключи VPN в WG Tunnel")
 	}
 
-	list := entries(warps)
+	want := max(*keep, 1)
+	minutes := *most
+	if minutes <= 0 {
+		// twice the time that the long tests need if nothing fails, and some for the short ones
+		minutes = 15 + 2*want*max(*long, 0)
+	}
+	s := &search{dir: dir, server: server, want: want, out: out,
+		deadline: time.Now().Add(time.Duration(minutes) * time.Minute)}
 	host, _, _ := net.SplitHostPort(server.endpoint)
-	fmt.Fprintf(out, "Сервер %s, адресов WARP: %d, до %d минут. Все VPN должны быть выключены.\n\n",
-		host, len(list), len(list)/2+1)
-	fmt.Fprintf(out, "%-22s  %-13s  %-13s  %s\n", "АДРЕС WARP", "ДО WARP", "ДО СЕРВЕРА", "СКОРОСТЬ")
+	fmt.Fprintf(out, "Сервер %s. Ищу хорошие адреса WARP: %d, не дольше %d минут.\n"+
+		"Все VPN должны быть выключены. Можно прервать (Ctrl+C): найденные уже сохранены в папке %s.\n",
+		host, want, minutes, bestDir)
 
-	var good []result
+	list := fromFiles(warps)
+	tested := map[string]bool{}
 	for _, e := range list {
-		r := test(e, server)
-		fmt.Fprintln(out, r)
-		if r.good() {
-			good = append(good, r)
-		}
+		tested[e.endpoint] = true
 	}
-	fmt.Fprintln(out)
-	if len(good) == 0 {
-		return errors.New("хорошего адреса нет; запусти ещё раз, случайные адреса будут другими")
-	}
-	sort.SliceStable(good, func(i, j int) bool {
-		if good[i].speed != good[j].speed {
-			return good[i].speed > good[j].speed
-		}
-		return good[i].server.ms() < good[j].server.ms()
-	})
-	good = spread(good)
-	limit := max(*keep, 1)
-
-	var best []result
-	if *long <= 0 {
-		best = good[:min(limit, len(good))]
-		if err := save(dir, server, best); err != nil {
+	list = append(list, randomEntries(warps, tested)...)
+	empty := 0
+	for n := 1; !s.finished() && len(list) > 0 && empty < giveUp; n++ {
+		fmt.Fprintf(out, "\nКруг %d, найдено %d из %d\n", n, len(s.best), want)
+		some, err := s.round(list)
+		if err != nil {
 			return err
 		}
-	} else if best, err = longTests(dir, server, good, limit, out); err != nil {
-		return err
+		if some {
+			empty = 0
+		} else {
+			empty++
+		}
+		list = randomEntries(warps, tested)
 	}
 
+	fmt.Fprintln(out)
+	if len(s.best) == 0 {
+		if s.serverSilent > s.warpLive/2 {
+			return errors.New("WARP работает, а сервер через него не отвечает: попробуй конфиги другого сервера")
+		}
+		return errors.New("хороших адресов не нашлось; проверь, что все VPN выключены, и попроси новые конфиги")
+	}
 	var names []string
-	for _, r := range best {
+	for _, r := range s.best {
 		names = append(names, r.endpoint)
 	}
-	fmt.Fprintf(out, "Лучшие: %s\nГотовые конфиги в папке %s: удали старые туннели из WG Tunnel и добавь эти.\n",
-		strings.Join(names, " "), filepath.Join(dir, bestDir))
+	fmt.Fprintf(out, "Найдено %d из %d: %s\nГотовые конфиги в папке %s: удали старые туннели из WG Tunnel и добавь эти.\n",
+		len(s.best), want, strings.Join(names, " "), filepath.Join(dir, bestDir))
 	return nil
-}
-
-// longTests keeps the good addresses open one after another until enough of them hold.
-func longTests(dir string, server *config, good []result, limit int, out io.Writer) ([]result, error) {
-	fmt.Fprintf(out, "Долгая проверка: по %d мин на адрес, пока не наберётся %d хороших. Оборвавшиеся отсеиваются.\n"+
-		"Можно прервать (Ctrl+C): прошедшие проверку уже сохранены в папке %s.\n\n",
-		*long, min(limit, len(good)), bestDir)
-	var best []result
-	serverSilent := 0
-	for _, r := range good {
-		l := testLong(r.entry, server, time.Duration(*long)*time.Minute)
-		fmt.Fprintln(out, l)
-		if l.died() && l.warpLive {
-			serverSilent++
-		}
-		if !l.good() {
-			continue
-		}
-		best = append(best, r)
-		if err := save(dir, server, best); err != nil {
-			return nil, err
-		}
-		if len(best) == limit {
-			break
-		}
-	}
-	fmt.Fprintln(out)
-	if len(best) == 0 {
-		if serverSilent > len(good)/2 {
-			return nil, errors.New("WARP работает, а сервер через него пропадает: попробуй конфиги другого сервера")
-		}
-		return nil, errors.New("ни один адрес не выдержал долгую проверку; запусти ещё раз, случайные адреса будут другими")
-	}
-	return best, nil
 }
 
 func main() {
